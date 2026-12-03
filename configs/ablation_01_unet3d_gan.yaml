@@ -23,9 +23,9 @@ loss:
 
 data:
   patch_size: [32, 128, 128]
-  patches_per_volume: 4
-  hu_window: [-160.0, 240.0]
-  max_patients: 100
+  patches_per_volume: 16
+  hu_window: [-1000.0, 1000.0]
+  max_patients: 70
   train_ratio: 0.70
   val_ratio: 0.15
   fg_sample_prob: 0.70
@@ -34,7 +34,7 @@ data:
 train:
   epochs: 20
   batch_size: 2
-  grad_accum_steps: 4
+  grad_accum_steps: 2
   lr_g: 2.0e-4
   lr_d: 1.0e-4
   beta1: 0.5

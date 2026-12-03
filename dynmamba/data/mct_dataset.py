@@ -20,13 +20,13 @@ PHASE_ALIASES = {
 }
 
 
-def hu_to_norm(arr: np.ndarray, hu_min: float = -160.0, hu_max: float = 240.0) -> np.ndarray:
+def hu_to_norm(arr: np.ndarray, hu_min: float = -1000.0, hu_max: float = 1000.0) -> np.ndarray:
     """Clip HU window and scale linearly to [-1.0, 1.0]."""
     clipped = np.clip(arr.astype(np.float32), hu_min, hu_max)
     return 2.0 * (clipped - hu_min) / (hu_max - hu_min) - 1.0
 
 
-def norm_to_hu(arr: np.ndarray, hu_min: float = -160.0, hu_max: float = 240.0) -> np.ndarray:
+def norm_to_hu(arr: np.ndarray, hu_min: float = -1000.0, hu_max: float = 1000.0) -> np.ndarray:
     """Invert [-1.0, 1.0] normalization back to Hounsfield Units."""
     return 0.5 * (arr.astype(np.float32) + 1.0) * (hu_max - hu_min) + hu_min
 
@@ -40,7 +40,6 @@ def load_nifti_dhw(path: str) -> np.ndarray:
         data = np.asarray(img.get_fdata(), dtype=np.float32)
         if data.ndim == 4:
             data = data[..., 0]
-        # nibabel uses (W, H, D) -> transpose to (D, H, W)
         return np.transpose(data, (2, 1, 0)).copy()
     except ImportError:
         import SimpleITK as sitk
@@ -75,17 +74,22 @@ def _match_phase_file(files: List[Path], aliases: List[str]) -> Optional[Path]:
     return scored[0][1]
 
 
-def _discover_patients_from_manifest(data_root: Path) -> Optional[List[Dict[str, Optional[str]]]]:
+def _discover_from_manifest(data_root: Path) -> Optional[Tuple[Dict[str, List[Dict[str, Optional[str]]]], bool]]:
     manifest = data_root / "manifest.csv"
     if not manifest.is_file():
         return None
-    records: List[Dict[str, Optional[str]]] = []
+
+    by_split: Dict[str, List[Dict[str, Optional[str]]]] = {"train": [], "val": [], "test": []}
+    flat: List[Dict[str, Optional[str]]] = []
+    has_split_col = False
+
     with open(manifest, "r", encoding="utf-8") as f:
         reader = csv.DictReader(f)
         for row in reader:
             pid = row.get("patient_id") or row.get("case_id") or row.get("id")
             if not pid:
                 continue
+
             def _resolve(key_opts: Sequence[str]) -> Optional[str]:
                 for k in key_opts:
                     val = row.get(k)
@@ -98,37 +102,45 @@ def _discover_patients_from_manifest(data_root: Path) -> Optional[List[Dict[str,
             ap = _resolve(["ap", "AP", "art", "arterial"])
             pvp = _resolve(["pvp", "PVP", "ven", "venous"])
             dp = _resolve(["dp", "DP", "del", "delayed"])
-            if nc and ap and pvp and dp:
-                records.append({
-                    "patient_id": str(pid),
-                    "NC": nc,
-                    "AP": ap,
-                    "PVP": pvp,
-                    "DP": dp,
-                    "LIVER": _resolve(["liver_mask", "liver", "LIVER"]),
-                    "TUMOR": _resolve(["tumor_mask", "tumor", "TUMOR"]),
-                    "subtype": row.get("subtype", "unknown"),
-                })
-    records.sort(key=lambda r: r["patient_id"])
-    return records if records else None
+            if not (nc and ap and pvp and dp):
+                continue
+
+            rec: Dict[str, Optional[str]] = {
+                "patient_id": str(pid),
+                "NC": nc,
+                "AP": ap,
+                "PVP": pvp,
+                "DP": dp,
+                "LIVER": _resolve(["liver_mask", "liver", "LIVER"]),
+                "TUMOR": _resolve(["tumor_mask", "tumor", "TUMOR"]),
+                "subtype": row.get("subtype", "unknown"),
+            }
+            split_val = (row.get("split") or "").strip().lower()
+            if split_val in ("train", "val", "test"):
+                has_split_col = True
+                by_split[split_val].append(rec)
+            else:
+                flat.append(rec)
+
+    if has_split_col:
+        for k in by_split:
+            by_split[k].sort(key=lambda r: r["patient_id"] or "")
+        return by_split, True
+
+    if flat:
+        flat.sort(key=lambda r: r["patient_id"] or "")
+        return {"all": flat}, False
+    return None
 
 
-def discover_patients(data_root: str) -> List[Dict[str, Optional[str]]]:
-    """Scan MCT-LTDiag directory for patients having all 4 registered phases (NC, AP, PVP, DP)."""
-    root = Path(data_root)
-    if not root.exists():
-        raise FileNotFoundError(f"Dataset root does not exist: {data_root}")
-
-    from_manifest = _discover_patients_from_manifest(root)
-    if from_manifest is not None:
-        return from_manifest
-
+def _scan_patient_folder(folder: Path) -> List[Dict[str, Optional[str]]]:
     records: List[Dict[str, Optional[str]]] = []
-    for pdir in sorted([p for p in root.iterdir() if p.is_dir()], key=lambda p: p.name):
+    if not folder.is_dir():
+        return records
+    for pdir in sorted([p for p in folder.iterdir() if p.is_dir()], key=lambda p: p.name):
         niftis = sorted(list(pdir.rglob("*.nii.gz")) + list(pdir.rglob("*.nii")))
         if not niftis:
             continue
-        # Prefer registered/preprocessed folder if present (as in MCT-LTDiag structure)
         reg_niftis = [f for f in niftis if "reg" in str(f.parent).lower() or "proc" in str(f.parent).lower()]
         pool = reg_niftis if len(reg_niftis) >= 4 else niftis
 
@@ -149,12 +161,6 @@ def discover_patients(data_root: str) -> List[Dict[str, Optional[str]]]:
                 "TUMOR": str(tumor) if tumor else None,
                 "subtype": "unknown",
             })
-
-    if not records:
-        raise RuntimeError(
-            f"No valid 4-phase (NC, AP, PVP, DP) patients found under {data_root}. "
-            "Provide patient subfolders with NIfTI files or a manifest.csv."
-        )
     return records
 
 
@@ -167,31 +173,74 @@ def discover_and_split_patients(
     save_split_path: Optional[str] = None,
 ) -> Dict[str, List[Dict[str, Optional[str]]]]:
     """
-    Deterministically select up to `max_patients` from MCT-LTDiag using `seed`
-    and split strictly at the patient level into train / val / test.
+    Load train / val / test splits for MCT-LTDiag:
+    - If `manifest.csv` has a `split` column OR `data_root` has `train/`, `val/`, `test/` folders,
+      `val` and `test` are preserved 100% intact, and `max_patients` caps ONLY the `train` split
+      (deterministically sampled using `seed`).
+    - Otherwise, splits the flat patient list into train / val / test first, then caps ONLY `train`
+      to `max_patients`.
     """
-    all_patients = discover_patients(data_root)
+    root = Path(data_root)
+    if not root.exists():
+        raise FileNotFoundError(f"Dataset root does not exist: {data_root}")
+
     rng = random.Random(seed)
-    shuffled = list(all_patients)
-    rng.shuffle(shuffled)
+    manifest_res = _discover_from_manifest(root)
 
+    if manifest_res is not None:
+        data_dict, has_splits = manifest_res
+        if has_splits:
+            train_all = list(data_dict["train"])
+            val_all = list(data_dict["val"])
+            test_all = list(data_dict["test"])
+        else:
+            all_patients = list(data_dict["all"])
+            rng.shuffle(all_patients)
+            n = len(all_patients)
+            n_train = max(1, int(round(n * train_ratio)))
+            n_val = max(1, int(round(n * val_ratio)))
+            if n_train + n_val >= n:
+                n_val = 1
+                n_train = max(1, n - 2)
+            train_all = all_patients[:n_train]
+            val_all = all_patients[n_train : n_train + n_val]
+            test_all = all_patients[n_train + n_val :]
+    elif (root / "train").is_dir() and (root / "val").is_dir() and (root / "test").is_dir():
+        train_all = _scan_patient_folder(root / "train")
+        val_all = _scan_patient_folder(root / "val")
+        test_all = _scan_patient_folder(root / "test")
+    else:
+        all_patients = _scan_patient_folder(root)
+        if len(all_patients) < 3:
+            raise RuntimeError(
+                f"No valid 4-phase (NC, AP, PVP, DP) patients found under {data_root}."
+            )
+        rng.shuffle(all_patients)
+        n = len(all_patients)
+        n_train = max(1, int(round(n * train_ratio)))
+        n_val = max(1, int(round(n * val_ratio)))
+        if n_train + n_val >= n:
+            n_val = 1
+            n_train = max(1, n - 2)
+        train_all = all_patients[:n_train]
+        val_all = all_patients[n_train : n_train + n_val]
+        test_all = all_patients[n_train + n_val :]
+
+    # Cap ONLY the train split to max_patients deterministically
+    train_shuffled = list(train_all)
+    rng.shuffle(train_shuffled)
     if max_patients is not None and max_patients > 0:
-        shuffled = shuffled[: min(max_patients, len(shuffled))]
-
-    n = len(shuffled)
-    if n < 3:
-        raise ValueError(f"Need at least 3 patients to split train/val/test, got {n}")
-
-    n_train = max(1, int(round(n * train_ratio)))
-    n_val = max(1, int(round(n * val_ratio)))
-    if n_train + n_val >= n:
-        n_val = 1
-        n_train = max(1, n - 2)
+        train_selected = sorted(
+            train_shuffled[: min(max_patients, len(train_shuffled))],
+            key=lambda r: r["patient_id"] or "",
+        )
+    else:
+        train_selected = sorted(train_shuffled, key=lambda r: r["patient_id"] or "")
 
     splits = {
-        "train": shuffled[:n_train],
-        "val": shuffled[n_train : n_train + n_val],
-        "test": shuffled[n_train + n_val :],
+        "train": train_selected,
+        "val": val_all,
+        "test": test_all,
     }
 
     if save_split_path is not None:
@@ -200,8 +249,7 @@ def discover_and_split_patients(
             json.dump(
                 {
                     "seed": seed,
-                    "max_patients": max_patients,
-                    "total_selected": n,
+                    "max_train_patients": max_patients,
                     "counts": {k: len(v) for k, v in splits.items()},
                     "patient_ids": {k: [x["patient_id"] for x in v] for k, v in splits.items()},
                 },
@@ -235,8 +283,8 @@ class MCTPatchDataset(Dataset):
         self,
         records: List[Dict[str, Optional[str]]],
         patch_size: Tuple[int, int, int] = (32, 128, 128),
-        patches_per_volume: int = 4,
-        hu_window: Tuple[float, float] = (-160.0, 240.0),
+        patches_per_volume: int = 16,
+        hu_window: Tuple[float, float] = (-1000.0, 1000.0),
         fg_sample_prob: float = 0.70,
         augment: bool = True,
         seed: int = 42,
@@ -270,8 +318,7 @@ class MCTPatchDataset(Dataset):
         elif rec.get("TUMOR"):
             roi = (load_nifti_dhw(rec["TUMOR"]) > 0).astype(np.float32)
         else:
-            # Soft-tissue body mask fallback (> -150 HU mapped to normalized threshold)
-            thresh = hu_to_norm(np.array([-150.0], dtype=np.float32), self.hu_min, self.hu_max)[0]
+            thresh = hu_to_norm(np.array([-200.0], dtype=np.float32), self.hu_min, self.hu_max)[0]
             roi = (nc > thresh).astype(np.float32)
 
         nc, ap, pvp, dp = _pad_to_min_shape([nc, ap, pvp, dp], self.patch_size, pad_val=-1.0)
@@ -290,7 +337,6 @@ class MCTPatchDataset(Dataset):
         pd, ph, pw = self.patch_size
         d, h, w = nc.shape
 
-        # Sample foreground-biased center for liver/soft-tissue patches
         if random.random() < self.fg_sample_prob:
             coords = np.argwhere(roi > 0)
             if len(coords) > 0:
@@ -307,9 +353,9 @@ class MCTPatchDataset(Dataset):
             y0 = random.randint(0, h - ph)
             x0 = random.randint(0, w - pw)
 
-        nc_p = nc[z0 : z0 + pd, y0 : y0 + ph, x0 : x0 + pw][None, ...]  # (1, D, H, W)
-        cect_p = cect[:, z0 : z0 + pd, y0 : y0 + ph, x0 : x0 + pw]       # (3, D, H, W)
-        roi_p = roi[z0 : z0 + pd, y0 : y0 + ph, x0 : x0 + pw][None, ...] # (1, D, H, W)
+        nc_p = nc[z0 : z0 + pd, y0 : y0 + ph, x0 : x0 + pw][None, ...]
+        cect_p = cect[:, z0 : z0 + pd, y0 : y0 + ph, x0 : x0 + pw]
+        roi_p = roi[z0 : z0 + pd, y0 : y0 + ph, x0 : x0 + pw][None, ...]
 
         if self.augment:
             if random.random() < 0.5:
@@ -334,7 +380,7 @@ class MCTVolumeDataset(Dataset):
     def __init__(
         self,
         records: List[Dict[str, Optional[str]]],
-        hu_window: Tuple[float, float] = (-160.0, 240.0),
+        hu_window: Tuple[float, float] = (-1000.0, 1000.0),
     ):
         self.records = records
         self.hu_min, self.hu_max = float(hu_window[0]), float(hu_window[1])
