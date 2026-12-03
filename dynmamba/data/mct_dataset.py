@@ -289,6 +289,7 @@ class MCTPatchDataset(Dataset):
         augment: bool = True,
         seed: int = 42,
         cache_in_ram: bool = False,
+        input_is_normalized: bool = True,
     ):
         self.records = records
         self.patch_size = tuple(int(x) for x in patch_size)
@@ -298,20 +299,27 @@ class MCTPatchDataset(Dataset):
         self.augment = augment
         self.base_seed = int(seed)
         self.cache_in_ram = cache_in_ram
+        self.input_is_normalized = bool(input_is_normalized)
         self._cache: Dict[str, Tuple[np.ndarray, np.ndarray, np.ndarray]] = {}
 
     def __len__(self) -> int:
         return len(self.records) * self.patches_per_volume
+
+    def _load_norm(self, path: str) -> np.ndarray:
+        arr = load_nifti_dhw(path)
+        if self.input_is_normalized:
+            return np.clip(arr, -1.0, 1.0).astype(np.float32)
+        return hu_to_norm(arr, self.hu_min, self.hu_max)
 
     def _load_patient(self, rec: Dict[str, Optional[str]]) -> Tuple[np.ndarray, np.ndarray, np.ndarray]:
         pid = rec["patient_id"]
         if self.cache_in_ram and pid in self._cache:
             return self._cache[pid]
 
-        nc = hu_to_norm(load_nifti_dhw(rec["NC"]), self.hu_min, self.hu_max)
-        ap = hu_to_norm(load_nifti_dhw(rec["AP"]), self.hu_min, self.hu_max)
-        pvp = hu_to_norm(load_nifti_dhw(rec["PVP"]), self.hu_min, self.hu_max)
-        dp = hu_to_norm(load_nifti_dhw(rec["DP"]), self.hu_min, self.hu_max)
+        nc = self._load_norm(rec["NC"])
+        ap = self._load_norm(rec["AP"])
+        pvp = self._load_norm(rec["PVP"])
+        dp = self._load_norm(rec["DP"])
 
         if rec.get("LIVER"):
             roi = (load_nifti_dhw(rec["LIVER"]) > 0).astype(np.float32)
@@ -381,19 +389,27 @@ class MCTVolumeDataset(Dataset):
         self,
         records: List[Dict[str, Optional[str]]],
         hu_window: Tuple[float, float] = (-1000.0, 1000.0),
+        input_is_normalized: bool = True,
     ):
         self.records = records
         self.hu_min, self.hu_max = float(hu_window[0]), float(hu_window[1])
+        self.input_is_normalized = bool(input_is_normalized)
 
     def __len__(self) -> int:
         return len(self.records)
 
+    def _load_norm(self, path: str) -> np.ndarray:
+        arr = load_nifti_dhw(path)
+        if self.input_is_normalized:
+            return np.clip(arr, -1.0, 1.0).astype(np.float32)
+        return hu_to_norm(arr, self.hu_min, self.hu_max)
+
     def __getitem__(self, idx: int) -> Dict[str, object]:
         rec = self.records[idx]
-        nc = hu_to_norm(load_nifti_dhw(rec["NC"]), self.hu_min, self.hu_max)
-        ap = hu_to_norm(load_nifti_dhw(rec["AP"]), self.hu_min, self.hu_max)
-        pvp = hu_to_norm(load_nifti_dhw(rec["PVP"]), self.hu_min, self.hu_max)
-        dp = hu_to_norm(load_nifti_dhw(rec["DP"]), self.hu_min, self.hu_max)
+        nc = self._load_norm(rec["NC"])
+        ap = self._load_norm(rec["AP"])
+        pvp = self._load_norm(rec["PVP"])
+        dp = self._load_norm(rec["DP"])
 
         cect = np.stack([ap, pvp, dp], axis=0)
         out: Dict[str, object] = {

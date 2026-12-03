@@ -58,7 +58,11 @@ def main():
     hu_min, hu_max = hu_window
     patch_size = tuple(int(x) for x in dcfg.get("patch_size", [32, 128, 128]))
 
-    test_ds = MCTVolumeDataset(splits["test"], hu_window=hu_window)
+    test_ds = MCTVolumeDataset(
+        splits["test"],
+        hu_window=hu_window,
+        input_is_normalized=bool(dcfg.get("input_is_normalized", True)),
+    )
     test_loader = DataLoader(test_ds, batch_size=1, shuffle=False, num_workers=1)
 
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
