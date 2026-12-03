@@ -1,0 +1,363 @@
+import csv
+import json
+import os
+import random
+from pathlib import Path
+from typing import Dict, List, Optional, Sequence, Tuple
+
+import numpy as np
+import torch
+from torch.utils.data import Dataset
+
+
+PHASE_ALIASES = {
+    "NC": ["nc", "ncct", "non_contrast", "non-contrast", "noncontrast", "plain"],
+    "AP": ["ap", "art", "arterial", "artery"],
+    "PVP": ["pvp", "vp", "ven", "venous", "portal", "portal_venous"],
+    "DP": ["dp", "del", "delay", "delayed", "equilibrium"],
+    "LIVER": ["liver", "liver_mask", "mask_liver", "organ_liver"],
+    "TUMOR": ["tumor", "tumor_mask", "mask_tumor", "lesion", "seg"],
+}
+
+
+def hu_to_norm(arr: np.ndarray, hu_min: float = -160.0, hu_max: float = 240.0) -> np.ndarray:
+    """Clip HU window and scale linearly to [-1.0, 1.0]."""
+    clipped = np.clip(arr.astype(np.float32), hu_min, hu_max)
+    return 2.0 * (clipped - hu_min) / (hu_max - hu_min) - 1.0
+
+
+def norm_to_hu(arr: np.ndarray, hu_min: float = -160.0, hu_max: float = 240.0) -> np.ndarray:
+    """Invert [-1.0, 1.0] normalization back to Hounsfield Units."""
+    return 0.5 * (arr.astype(np.float32) + 1.0) * (hu_max - hu_min) + hu_min
+
+
+def load_nifti_dhw(path: str) -> np.ndarray:
+    """Load a 3D NIfTI file as float32 array in (D, H, W) order."""
+    try:
+        import nibabel as nib
+
+        img = nib.load(path)
+        data = np.asarray(img.get_fdata(), dtype=np.float32)
+        if data.ndim == 4:
+            data = data[..., 0]
+        # nibabel uses (W, H, D) -> transpose to (D, H, W)
+        return np.transpose(data, (2, 1, 0)).copy()
+    except ImportError:
+        import SimpleITK as sitk
+
+        img = sitk.ReadImage(path)
+        data = sitk.GetArrayFromImage(img).astype(np.float32)
+        if data.ndim == 4:
+            data = data[0]
+        return data
+
+
+def _match_phase_file(files: List[Path], aliases: List[str]) -> Optional[Path]:
+    """Find best matching NIfTI file in patient directory for a phase/mask."""
+    scored: List[Tuple[int, Path]] = []
+    for p in files:
+        stem = p.name.lower()
+        for ext in (".nii.gz", ".nii"):
+            if stem.endswith(ext):
+                stem = stem[: -len(ext)]
+                break
+        tokens = [t for t in stem.replace("-", "_").split("_") if t]
+        for idx, alias in enumerate(aliases):
+            if stem == alias or alias in tokens:
+                scored.append((idx, p))
+                break
+            elif alias in stem:
+                scored.append((idx + 100, p))
+                break
+    if not scored:
+        return None
+    scored.sort(key=lambda x: (x[0], len(x[1].name)))
+    return scored[0][1]
+
+
+def _discover_patients_from_manifest(data_root: Path) -> Optional[List[Dict[str, Optional[str]]]]:
+    manifest = data_root / "manifest.csv"
+    if not manifest.is_file():
+        return None
+    records: List[Dict[str, Optional[str]]] = []
+    with open(manifest, "r", encoding="utf-8") as f:
+        reader = csv.DictReader(f)
+        for row in reader:
+            pid = row.get("patient_id") or row.get("case_id") or row.get("id")
+            if not pid:
+                continue
+            def _resolve(key_opts: Sequence[str]) -> Optional[str]:
+                for k in key_opts:
+                    val = row.get(k)
+                    if val:
+                        p = Path(val)
+                        return str(p if p.is_absolute() else (data_root / p))
+                return None
+
+            nc = _resolve(["nc", "NC", "ncct", "NCCT"])
+            ap = _resolve(["ap", "AP", "art", "arterial"])
+            pvp = _resolve(["pvp", "PVP", "ven", "venous"])
+            dp = _resolve(["dp", "DP", "del", "delayed"])
+            if nc and ap and pvp and dp:
+                records.append({
+                    "patient_id": str(pid),
+                    "NC": nc,
+                    "AP": ap,
+                    "PVP": pvp,
+                    "DP": dp,
+                    "LIVER": _resolve(["liver_mask", "liver", "LIVER"]),
+                    "TUMOR": _resolve(["tumor_mask", "tumor", "TUMOR"]),
+                    "subtype": row.get("subtype", "unknown"),
+                })
+    records.sort(key=lambda r: r["patient_id"])
+    return records if records else None
+
+
+def discover_patients(data_root: str) -> List[Dict[str, Optional[str]]]:
+    """Scan MCT-LTDiag directory for patients having all 4 registered phases (NC, AP, PVP, DP)."""
+    root = Path(data_root)
+    if not root.exists():
+        raise FileNotFoundError(f"Dataset root does not exist: {data_root}")
+
+    from_manifest = _discover_patients_from_manifest(root)
+    if from_manifest is not None:
+        return from_manifest
+
+    records: List[Dict[str, Optional[str]]] = []
+    for pdir in sorted([p for p in root.iterdir() if p.is_dir()], key=lambda p: p.name):
+        niftis = sorted(list(pdir.rglob("*.nii.gz")) + list(pdir.rglob("*.nii")))
+        if not niftis:
+            continue
+        # Prefer registered/preprocessed folder if present (as in MCT-LTDiag structure)
+        reg_niftis = [f for f in niftis if "reg" in str(f.parent).lower() or "proc" in str(f.parent).lower()]
+        pool = reg_niftis if len(reg_niftis) >= 4 else niftis
+
+        nc = _match_phase_file(pool, PHASE_ALIASES["NC"])
+        ap = _match_phase_file(pool, PHASE_ALIASES["AP"])
+        pvp = _match_phase_file(pool, PHASE_ALIASES["PVP"])
+        dp = _match_phase_file(pool, PHASE_ALIASES["DP"])
+        if nc and ap and pvp and dp:
+            liver = _match_phase_file(niftis, PHASE_ALIASES["LIVER"])
+            tumor = _match_phase_file(niftis, PHASE_ALIASES["TUMOR"])
+            records.append({
+                "patient_id": pdir.name,
+                "NC": str(nc),
+                "AP": str(ap),
+                "PVP": str(pvp),
+                "DP": str(dp),
+                "LIVER": str(liver) if liver else None,
+                "TUMOR": str(tumor) if tumor else None,
+                "subtype": "unknown",
+            })
+
+    if not records:
+        raise RuntimeError(
+            f"No valid 4-phase (NC, AP, PVP, DP) patients found under {data_root}. "
+            "Provide patient subfolders with NIfTI files or a manifest.csv."
+        )
+    return records
+
+
+def discover_and_split_patients(
+    data_root: str,
+    max_patients: Optional[int] = None,
+    train_ratio: float = 0.70,
+    val_ratio: float = 0.15,
+    seed: int = 42,
+    save_split_path: Optional[str] = None,
+) -> Dict[str, List[Dict[str, Optional[str]]]]:
+    """
+    Deterministically select up to `max_patients` from MCT-LTDiag using `seed`
+    and split strictly at the patient level into train / val / test.
+    """
+    all_patients = discover_patients(data_root)
+    rng = random.Random(seed)
+    shuffled = list(all_patients)
+    rng.shuffle(shuffled)
+
+    if max_patients is not None and max_patients > 0:
+        shuffled = shuffled[: min(max_patients, len(shuffled))]
+
+    n = len(shuffled)
+    if n < 3:
+        raise ValueError(f"Need at least 3 patients to split train/val/test, got {n}")
+
+    n_train = max(1, int(round(n * train_ratio)))
+    n_val = max(1, int(round(n * val_ratio)))
+    if n_train + n_val >= n:
+        n_val = 1
+        n_train = max(1, n - 2)
+
+    splits = {
+        "train": shuffled[:n_train],
+        "val": shuffled[n_train : n_train + n_val],
+        "test": shuffled[n_train + n_val :],
+    }
+
+    if save_split_path is not None:
+        os.makedirs(os.path.dirname(save_split_path), exist_ok=True)
+        with open(save_split_path, "w", encoding="utf-8") as f:
+            json.dump(
+                {
+                    "seed": seed,
+                    "max_patients": max_patients,
+                    "total_selected": n,
+                    "counts": {k: len(v) for k, v in splits.items()},
+                    "patient_ids": {k: [x["patient_id"] for x in v] for k, v in splits.items()},
+                },
+                f,
+                indent=2,
+            )
+    return splits
+
+
+def _pad_to_min_shape(vols: List[np.ndarray], min_shape: Tuple[int, int, int], pad_val: float = -1.0) -> List[np.ndarray]:
+    d, h, w = vols[0].shape
+    pd = max(0, min_shape[0] - d)
+    ph = max(0, min_shape[1] - h)
+    pw = max(0, min_shape[2] - w)
+    if pd == 0 and ph == 0 and pw == 0:
+        return vols
+    pad_cfg = ((0, pd), (0, ph), (0, pw))
+    return [np.pad(v, pad_cfg, mode="constant", constant_values=pad_val) for v in vols]
+
+
+class MCTPatchDataset(Dataset):
+    """
+    3D Patch dataset (default 32x128x128) for training Unified Multi-Phase DynMamba-GAN.
+    Returns:
+        ncct: (1, D, H, W) in [-1, 1]
+        cect: (3, D, H, W) ordered [AP, PVP, DP] in [-1, 1]
+        roi_mask: (1, D, H, W) float32 (liver/tumor union if available, else soft-tissue fallback)
+    """
+
+    def __init__(
+        self,
+        records: List[Dict[str, Optional[str]]],
+        patch_size: Tuple[int, int, int] = (32, 128, 128),
+        patches_per_volume: int = 4,
+        hu_window: Tuple[float, float] = (-160.0, 240.0),
+        fg_sample_prob: float = 0.70,
+        augment: bool = True,
+        seed: int = 42,
+        cache_in_ram: bool = False,
+    ):
+        self.records = records
+        self.patch_size = tuple(int(x) for x in patch_size)
+        self.patches_per_volume = int(patches_per_volume)
+        self.hu_min, self.hu_max = float(hu_window[0]), float(hu_window[1])
+        self.fg_sample_prob = float(fg_sample_prob)
+        self.augment = augment
+        self.base_seed = int(seed)
+        self.cache_in_ram = cache_in_ram
+        self._cache: Dict[str, Tuple[np.ndarray, np.ndarray, np.ndarray]] = {}
+
+    def __len__(self) -> int:
+        return len(self.records) * self.patches_per_volume
+
+    def _load_patient(self, rec: Dict[str, Optional[str]]) -> Tuple[np.ndarray, np.ndarray, np.ndarray]:
+        pid = rec["patient_id"]
+        if self.cache_in_ram and pid in self._cache:
+            return self._cache[pid]
+
+        nc = hu_to_norm(load_nifti_dhw(rec["NC"]), self.hu_min, self.hu_max)
+        ap = hu_to_norm(load_nifti_dhw(rec["AP"]), self.hu_min, self.hu_max)
+        pvp = hu_to_norm(load_nifti_dhw(rec["PVP"]), self.hu_min, self.hu_max)
+        dp = hu_to_norm(load_nifti_dhw(rec["DP"]), self.hu_min, self.hu_max)
+
+        if rec.get("LIVER"):
+            roi = (load_nifti_dhw(rec["LIVER"]) > 0).astype(np.float32)
+        elif rec.get("TUMOR"):
+            roi = (load_nifti_dhw(rec["TUMOR"]) > 0).astype(np.float32)
+        else:
+            # Soft-tissue body mask fallback (> -150 HU mapped to normalized threshold)
+            thresh = hu_to_norm(np.array([-150.0], dtype=np.float32), self.hu_min, self.hu_max)[0]
+            roi = (nc > thresh).astype(np.float32)
+
+        nc, ap, pvp, dp = _pad_to_min_shape([nc, ap, pvp, dp], self.patch_size, pad_val=-1.0)
+        [roi] = _pad_to_min_shape([roi], self.patch_size, pad_val=0.0)
+
+        cect = np.stack([ap, pvp, dp], axis=0)
+        if self.cache_in_ram:
+            self._cache[pid] = (nc, cect, roi)
+        return nc, cect, roi
+
+    def __getitem__(self, idx: int) -> Dict[str, torch.Tensor]:
+        vol_idx = idx // self.patches_per_volume
+        rec = self.records[vol_idx]
+        nc, cect, roi = self._load_patient(rec)
+
+        pd, ph, pw = self.patch_size
+        d, h, w = nc.shape
+
+        # Sample foreground-biased center for liver/soft-tissue patches
+        if random.random() < self.fg_sample_prob:
+            coords = np.argwhere(roi > 0)
+            if len(coords) > 0:
+                cz, cy, cx = coords[random.randrange(len(coords))]
+                z0 = int(np.clip(cz - pd // 2, 0, d - pd))
+                y0 = int(np.clip(cy - ph // 2, 0, h - ph))
+                x0 = int(np.clip(cx - pw // 2, 0, w - pw))
+            else:
+                z0 = random.randint(0, d - pd)
+                y0 = random.randint(0, h - ph)
+                x0 = random.randint(0, w - pw)
+        else:
+            z0 = random.randint(0, d - pd)
+            y0 = random.randint(0, h - ph)
+            x0 = random.randint(0, w - pw)
+
+        nc_p = nc[z0 : z0 + pd, y0 : y0 + ph, x0 : x0 + pw][None, ...]  # (1, D, H, W)
+        cect_p = cect[:, z0 : z0 + pd, y0 : y0 + ph, x0 : x0 + pw]       # (3, D, H, W)
+        roi_p = roi[z0 : z0 + pd, y0 : y0 + ph, x0 : x0 + pw][None, ...] # (1, D, H, W)
+
+        if self.augment:
+            if random.random() < 0.5:
+                nc_p = nc_p[:, :, ::-1, :].copy()
+                cect_p = cect_p[:, :, ::-1, :].copy()
+                roi_p = roi_p[:, :, ::-1, :].copy()
+            if random.random() < 0.5:
+                nc_p = nc_p[:, :, :, ::-1].copy()
+                cect_p = cect_p[:, :, :, ::-1].copy()
+                roi_p = roi_p[:, :, :, ::-1].copy()
+
+        return {
+            "ncct": torch.from_numpy(np.ascontiguousarray(nc_p)),
+            "cect": torch.from_numpy(np.ascontiguousarray(cect_p)),
+            "roi_mask": torch.from_numpy(np.ascontiguousarray(roi_p)),
+        }
+
+
+class MCTVolumeDataset(Dataset):
+    """Full 3D volume dataset for validation and sliding-window evaluation."""
+
+    def __init__(
+        self,
+        records: List[Dict[str, Optional[str]]],
+        hu_window: Tuple[float, float] = (-160.0, 240.0),
+    ):
+        self.records = records
+        self.hu_min, self.hu_max = float(hu_window[0]), float(hu_window[1])
+
+    def __len__(self) -> int:
+        return len(self.records)
+
+    def __getitem__(self, idx: int) -> Dict[str, object]:
+        rec = self.records[idx]
+        nc = hu_to_norm(load_nifti_dhw(rec["NC"]), self.hu_min, self.hu_max)
+        ap = hu_to_norm(load_nifti_dhw(rec["AP"]), self.hu_min, self.hu_max)
+        pvp = hu_to_norm(load_nifti_dhw(rec["PVP"]), self.hu_min, self.hu_max)
+        dp = hu_to_norm(load_nifti_dhw(rec["DP"]), self.hu_min, self.hu_max)
+
+        cect = np.stack([ap, pvp, dp], axis=0)
+        out: Dict[str, object] = {
+            "patient_id": rec["patient_id"],
+            "subtype": rec.get("subtype", "unknown"),
+            "ncct": torch.from_numpy(nc[None, ...]),
+            "cect": torch.from_numpy(cect),
+        }
+        if rec.get("LIVER"):
+            out["liver_mask"] = torch.from_numpy((load_nifti_dhw(rec["LIVER"]) > 0).astype(np.float32)[None, ...])
+        if rec.get("TUMOR"):
+            out["tumor_mask"] = torch.from_numpy((load_nifti_dhw(rec["TUMOR"]) > 0).astype(np.float32)[None, ...])
+        return out

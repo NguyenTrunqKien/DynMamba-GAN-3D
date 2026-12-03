@@ -1,0 +1,45 @@
+# Ablation 04 (Proposed): Full 3D DynMamba-GAN (+ 3D PatchGAN + L_dyn + Delta-HU residual)
+experiment_name: "ablation_04_dynmamba_gan_full"
+seed: 42
+
+model:
+  model_type: "dynmamba3d"
+  in_ch: 1
+  out_ch: 3
+  channels: 16
+  blocks: 2
+  residual_delta: true
+  use_gan: true
+  disc_in_ch: 4
+  disc_ndf: 32
+  disc_n_layers: 3
+
+loss:
+  gan_mode: "lsgan"
+  lambda_adv: 1.0
+  lambda_pix: 100.0
+  lambda_dyn: 30.0
+  roi_weight: 1.0
+
+data:
+  patch_size: [32, 128, 128]
+  patches_per_volume: 4
+  hu_window: [-160.0, 240.0]
+  max_patients: 100
+  train_ratio: 0.70
+  val_ratio: 0.15
+  fg_sample_prob: 0.70
+  num_workers: 2
+
+train:
+  epochs: 20
+  batch_size: 2
+  grad_accum_steps: 4
+  lr_g: 2.0e-4
+  lr_d: 1.0e-4
+  beta1: 0.5
+  beta2: 0.999
+  poly_power: 0.9
+  gan_warmup_epochs: 2
+  amp: true
+  grad_clip_norm: 5.0
