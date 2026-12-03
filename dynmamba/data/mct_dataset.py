@@ -259,6 +259,18 @@ def discover_and_split_patients(
     return splits
 
 
+def _align_to_shape(vol: np.ndarray, target_shape: Tuple[int, int, int], is_mask: bool = False) -> np.ndarray:
+    """Align a 3D (D, H, W) volume to the reference PVP shape if shapes differ."""
+    if vol.shape == target_shape:
+        return vol
+    t = torch.from_numpy(np.ascontiguousarray(vol, dtype=np.float32))[None, None, ...]
+    if is_mask:
+        out = torch.nn.functional.interpolate(t, size=target_shape, mode="nearest")
+    else:
+        out = torch.nn.functional.interpolate(t, size=target_shape, mode="trilinear", align_corners=False)
+    return out[0, 0].numpy().astype(np.float32)
+
+
 def _pad_to_min_shape(vols: List[np.ndarray], min_shape: Tuple[int, int, int], pad_val: float = -1.0) -> List[np.ndarray]:
     d, h, w = vols[0].shape
     pd = max(0, min_shape[0] - d)
@@ -321,10 +333,15 @@ class MCTPatchDataset(Dataset):
         pvp = self._load_norm(rec["PVP"])
         dp = self._load_norm(rec["DP"])
 
+        ref_shape = pvp.shape
+        nc = _align_to_shape(nc, ref_shape, is_mask=False)
+        ap = _align_to_shape(ap, ref_shape, is_mask=False)
+        dp = _align_to_shape(dp, ref_shape, is_mask=False)
+
         if rec.get("LIVER"):
-            roi = (load_nifti_dhw(rec["LIVER"]) > 0).astype(np.float32)
+            roi = _align_to_shape((load_nifti_dhw(rec["LIVER"]) > 0).astype(np.float32), ref_shape, is_mask=True)
         elif rec.get("TUMOR"):
-            roi = (load_nifti_dhw(rec["TUMOR"]) > 0).astype(np.float32)
+            roi = _align_to_shape((load_nifti_dhw(rec["TUMOR"]) > 0).astype(np.float32), ref_shape, is_mask=True)
         else:
             thresh = hu_to_norm(np.array([-200.0], dtype=np.float32), self.hu_min, self.hu_max)[0]
             roi = (nc > thresh).astype(np.float32)
@@ -411,6 +428,11 @@ class MCTVolumeDataset(Dataset):
         pvp = self._load_norm(rec["PVP"])
         dp = self._load_norm(rec["DP"])
 
+        ref_shape = pvp.shape
+        nc = _align_to_shape(nc, ref_shape, is_mask=False)
+        ap = _align_to_shape(ap, ref_shape, is_mask=False)
+        dp = _align_to_shape(dp, ref_shape, is_mask=False)
+
         cect = np.stack([ap, pvp, dp], axis=0)
         out: Dict[str, object] = {
             "patient_id": rec["patient_id"],
@@ -419,7 +441,9 @@ class MCTVolumeDataset(Dataset):
             "cect": torch.from_numpy(cect),
         }
         if rec.get("LIVER"):
-            out["liver_mask"] = torch.from_numpy((load_nifti_dhw(rec["LIVER"]) > 0).astype(np.float32)[None, ...])
+            lm = _align_to_shape((load_nifti_dhw(rec["LIVER"]) > 0).astype(np.float32), ref_shape, is_mask=True)
+            out["liver_mask"] = torch.from_numpy(lm[None, ...])
         if rec.get("TUMOR"):
-            out["tumor_mask"] = torch.from_numpy((load_nifti_dhw(rec["TUMOR"]) > 0).astype(np.float32)[None, ...])
+            tm = _align_to_shape((load_nifti_dhw(rec["TUMOR"]) > 0).astype(np.float32), ref_shape, is_mask=True)
+            out["tumor_mask"] = torch.from_numpy(tm[None, ...])
         return out
