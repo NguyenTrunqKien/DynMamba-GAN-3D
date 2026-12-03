@@ -300,7 +300,7 @@ class MCTPatchDataset(Dataset):
         fg_sample_prob: float = 0.70,
         augment: bool = True,
         seed: int = 42,
-        cache_in_ram: bool = True,
+        cache_in_ram: bool = False,
         input_is_normalized: bool = True,
     ):
         self.records = records
