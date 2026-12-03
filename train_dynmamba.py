@@ -356,6 +356,14 @@ def main():
                 else:
                     epoch_logs["d_loss"].append(0.0)
 
+                if is_main and (step_idx % 100 == 0 or step_idx == len(train_loader)):
+                    print(
+                        f"  [Epoch {epoch:02d}/{epochs}] Step {step_idx:04d}/{len(train_loader):04d} | "
+                        f"G={g_stats['g_total']:.2f} (pix={g_stats['g_pix']:.4f}, dyn={g_stats['g_dyn']:.4f}, adv={g_stats['g_adv']:.4f}) | "
+                        f"D={epoch_logs['d_loss'][-1]:.4f}",
+                        flush=True,
+                    )
+
             if is_ddp:
                 dist.barrier()
 
