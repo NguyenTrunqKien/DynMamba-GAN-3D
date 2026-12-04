@@ -44,6 +44,7 @@ def parse_args():
     parser.add_argument("--no_lpips", action="store_true", help="Disable LPIPS evaluation")
     parser.add_argument("--eval_dice", action="store_true", help="Enable TotalSegmentator downstream DICE evaluation")
     parser.add_argument("--gt_seg_cache_dir", type=str, default=None, help="Shared cache dir for GT TotalSegmentator masks")
+    parser.add_argument("--save_nifti", action="store_true", help="Save synthesized 3D NIfTI volumes per phase")
     parser.add_argument("--allow_fallback", action="store_true", help="Allow fallback SSM when mamba_ssm missing")
     return parser.parse_args()
 
@@ -71,6 +72,8 @@ def main():
     splits = discover_and_split_patients(
         data_root=args.data_root,
         max_patients=dcfg.get("max_patients"),
+        max_val_patients=dcfg.get("max_val_patients", 20),
+        max_test_patients=dcfg.get("max_test_patients", 20),
         train_ratio=float(dcfg.get("train_ratio", 0.70)),
         val_ratio=float(dcfg.get("val_ratio", 0.15)),
         seed=seed,
@@ -139,6 +142,15 @@ def main():
             row["soft_lpips"] = compute_lpips_volume(
                 pred_hu, gt_hu, body_mask, device=("cuda" if device.type == "cuda" else "cpu")
             )
+
+        if args.save_nifti:
+            import nibabel as nib
+
+            affine = _load_affine(target_path)
+            phase_dir = os.path.join(args.output_dir, "pred_nifti", pname)
+            os.makedirs(phase_dir, exist_ok=True)
+            vol_whd = np.transpose(pred_hu.astype(np.float32), (2, 1, 0))
+            nib.save(nib.Nifti1Image(vol_whd, affine), os.path.join(phase_dir, f"{pid}_{pname}_pred.nii.gz"))
 
         if args.eval_dice:
             affine = _load_affine(target_path)

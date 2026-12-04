@@ -178,6 +178,8 @@ def main():
         splits = discover_and_split_patients(
             data_root=args.data_root,
             max_patients=dcfg.get("max_patients"),
+            max_val_patients=dcfg.get("max_val_patients", 20),
+            max_test_patients=dcfg.get("max_test_patients", 20),
             train_ratio=float(dcfg.get("train_ratio", 0.70)),
             val_ratio=float(dcfg.get("val_ratio", 0.15)),
             seed=seed,

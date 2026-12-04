@@ -178,6 +178,8 @@ def _scan_patient_folder(folder: Path) -> List[Dict[str, Optional[str]]]:
 def discover_and_split_patients(
     data_root: str,
     max_patients: Optional[int] = None,
+    max_val_patients: Optional[int] = None,
+    max_test_patients: Optional[int] = None,
     train_ratio: float = 0.70,
     val_ratio: float = 0.15,
     seed: int = 42,
@@ -185,8 +187,8 @@ def discover_and_split_patients(
 ) -> Dict[str, List[Dict[str, Optional[str]]]]:
     """
     Load train / val / test splits for MCT-LTDiag:
-    - Preserves `val` and `test` 100% intact.
-    - Caps ONLY `train` to `max_patients` deterministically via `seed`.
+    - Caps `train` to `max_patients`, `val` to `max_val_patients`, and `test` to `max_test_patients`
+      deterministically via `seed`.
     """
     root = Path(data_root)
     if not root.exists():
@@ -232,17 +234,18 @@ def discover_and_split_patients(
         val_all = all_patients[n_train : n_train + n_val]
         test_all = all_patients[n_train + n_val :]
 
-    train_shuffled = list(train_all)
-    rng.shuffle(train_shuffled)
-    if max_patients is not None and max_patients > 0:
-        train_selected = sorted(
-            train_shuffled[: min(max_patients, len(train_shuffled))],
-            key=lambda r: r["patient_id"] or "",
-        )
-    else:
-        train_selected = sorted(train_shuffled, key=lambda r: r["patient_id"] or "")
+    def _sample_split(items: List[Dict[str, Optional[str]]], limit: Optional[int]) -> List[Dict[str, Optional[str]]]:
+        shuffled = list(items)
+        rng.shuffle(shuffled)
+        if limit is not None and limit > 0:
+            shuffled = shuffled[: min(limit, len(shuffled))]
+        return sorted(shuffled, key=lambda r: r["patient_id"] or "")
 
-    splits = {"train": train_selected, "val": val_all, "test": test_all}
+    splits = {
+        "train": _sample_split(train_all, max_patients),
+        "val": _sample_split(val_all, max_val_patients),
+        "test": _sample_split(test_all, max_test_patients),
+    }
 
     if save_split_path is not None:
         os.makedirs(os.path.dirname(save_split_path), exist_ok=True)
