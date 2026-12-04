@@ -423,6 +423,7 @@ class MCTPhaseVolumeDataset(Dataset):
             "subtype": rec.get("subtype", "unknown"),
             "phase_name": pkey,
             "phase_id": pid_int,
+            "target_path": rec[pkey],
             "ncct": torch.from_numpy(nc[None, ...]),
             "target": torch.from_numpy(tgt[None, ...]),
         }

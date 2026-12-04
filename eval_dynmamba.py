@@ -15,10 +15,21 @@ from dynmamba.models.builder import build_generator, sliding_window_infer_3d
 from dynmamba.utils.metrics_q1 import (
     SOFT_WINDOW_HU,
     build_clean_body_mask,
+    compute_lpips_volume,
     evaluate_dual_window_metrics,
+    evaluate_totalseg_dice,
     evaluate_window_metrics,
 )
 from dynmamba.utils.seed import seed_everything
+
+
+def _load_affine(nifti_path: str) -> np.ndarray:
+    try:
+        import nibabel as nib
+
+        return nib.load(nifti_path).affine
+    except Exception:
+        return np.eye(4, dtype=np.float32)
 
 
 def parse_args():
@@ -30,6 +41,9 @@ def parse_args():
     parser.add_argument("--phase", type=str, default=None, help="Phase mode: ap | pvp | dp (single) or all (unified)")
     parser.add_argument("--max_patients", type=int, default=None, help="Max patients in TRAIN split (val & test kept intact)")
     parser.add_argument("--seed", type=int, default=None, help="Override seed")
+    parser.add_argument("--no_lpips", action="store_true", help="Disable LPIPS evaluation")
+    parser.add_argument("--eval_dice", action="store_true", help="Enable TotalSegmentator downstream DICE evaluation")
+    parser.add_argument("--gt_seg_cache_dir", type=str, default=None, help="Shared cache dir for GT TotalSegmentator masks")
     parser.add_argument("--allow_fallback", action="store_true", help="Allow fallback SSM when mamba_ssm missing")
     return parser.parse_args()
 
@@ -84,6 +98,7 @@ def main():
     if device.type == "cuda":
         torch.cuda.reset_peak_memory_stats(device)
 
+    seg_cache_dir = args.gt_seg_cache_dir or os.path.join(args.output_dir, "_gt_totalseg_cache")
     per_case_rows: List[Dict[str, object]] = []
     per_phase_buckets: Dict[str, Dict[str, List[float]]] = {}
 
@@ -92,6 +107,7 @@ def main():
         subtype = str(batch["subtype"][0])
         pname = str(batch["phase_name"][0]).upper()
         phase_id = int(batch["phase_id"][0]) if use_phase_cond else None
+        target_path = str(batch["target_path"][0])
 
         ncct = batch["ncct"].to(device)
         target = batch["target"].to(device)
@@ -119,6 +135,24 @@ def main():
             **dw,
         }
 
+        if not args.no_lpips:
+            row["soft_lpips"] = compute_lpips_volume(
+                pred_hu, gt_hu, body_mask, device=("cuda" if device.type == "cuda" else "cpu")
+            )
+
+        if args.eval_dice:
+            affine = _load_affine(target_path)
+            cache_file = os.path.join(seg_cache_dir, f"{pid}_{pname}.npz")
+            dice_res = evaluate_totalseg_dice(
+                pred_hu,
+                gt_hu,
+                affine=affine,
+                gt_cache_path=cache_file,
+                fast=True,
+                device=("gpu" if device.type == "cuda" else "cpu"),
+            )
+            row.update(dice_res)
+
         if liver_mask is not None and np.any(liver_mask):
             lm = evaluate_window_metrics(pred_hu, gt_hu, liver_mask, *SOFT_WINDOW_HU)
             row["liver_mae"] = lm["mae"]
@@ -139,7 +173,12 @@ def main():
 
     csv_path = os.path.join(args.output_dir, "test_per_case.csv")
     if per_case_rows:
-        fieldnames = list(per_case_rows[0].keys())
+        # Union of all fieldnames in case some organs are absent on certain scans
+        fieldnames: List[str] = []
+        for r in per_case_rows:
+            for k in r.keys():
+                if k not in fieldnames:
+                    fieldnames.append(k)
         with open(csv_path, "w", newline="", encoding="utf-8") as f:
             writer = csv.DictWriter(f, fieldnames=fieldnames)
             writer.writeheader()

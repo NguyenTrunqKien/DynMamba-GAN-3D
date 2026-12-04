@@ -4,13 +4,15 @@ Aligned with the Dual-Windowing & Clean Body Mask protocol:
   - Clean Body Mask Omega_B: target_hu > -500 HU -> largest 3D component -> 2D binary_fill_holes.
   - Full Window:        [-1000, 1000] HU (L = 2000.0 HU)
   - Soft-Tissue Window: [-200, 300]   HU (L = 500.0 HU, WL=50, WW=500)
-  - Metrics: MAE (HU), RMSE (HU), PSNR (dB), SSIM (Wang et al. 11x11 sigma=1.5), NCC.
+  - Metrics: MAE (HU), RMSE (HU), PSNR (dB), SSIM (Wang et al. 11x11 sigma=1.5), NCC, LPIPS, TotalSegmentator DICE.
   - ROI-level evaluation: Liver / Tumor MAE, PSNR, SSIM.
 """
 
-from typing import Dict, Tuple
+import os
+from typing import Dict, Optional, Tuple
 
 import numpy as np
+import torch
 
 try:
     from scipy import ndimage as ndi
@@ -186,4 +188,152 @@ def evaluate_dual_window_metrics(
         out[f"full_{k}"] = v
     for k, v in soft_m.items():
         out[f"soft_{k}"] = v
+    return out
+
+
+# ==============================================================================
+# LPIPS (Perceptual Similarity on Soft-Tissue Window [-200, 300] HU)
+# ==============================================================================
+
+_LPIPS_CACHE: Dict[Tuple[str, str], object] = {}
+
+
+def _get_lpips_model(net: str = "alex", device: str = "cpu"):
+    key = (net, device)
+    if key in _LPIPS_CACHE:
+        return _LPIPS_CACHE[key]
+    import lpips
+
+    model = lpips.LPIPS(net=net, verbose=False).to(device).eval()
+    for p in model.parameters():
+        p.requires_grad_(False)
+    _LPIPS_CACHE[key] = model
+    return model
+
+
+@torch.no_grad()
+def compute_lpips_volume(
+    pred_hu: np.ndarray,
+    target_hu: np.ndarray,
+    mask: np.ndarray,
+    device: str = "cuda",
+    net: str = "alex",
+    batch_size: int = 16,
+) -> float:
+    """Compute mean slice-wise LPIPS in Soft-Tissue Window [-200, 300] HU inside `mask`."""
+    if not np.any(mask):
+        return float("nan")
+    try:
+        dev = "cuda" if (device.startswith("cuda") and torch.cuda.is_available()) else "cpu"
+        loss_fn = _get_lpips_model(net=net, device=dev)
+    except ImportError:
+        return float("nan")
+
+    w_min, w_max = SOFT_WINDOW_HU
+    p_norm = 2.0 * (np.clip(pred_hu.astype(np.float32), w_min, w_max) - w_min) / (w_max - w_min) - 1.0
+    t_norm = 2.0 * (np.clip(target_hu.astype(np.float32), w_min, w_max) - w_min) / (w_max - w_min) - 1.0
+    p_norm[~mask] = -1.0
+    t_norm[~mask] = -1.0
+
+    valid_z = [z for z in range(pred_hu.shape[0]) if np.any(mask[z])]
+    if not valid_z:
+        return float("nan")
+
+    scores = []
+    for i in range(0, len(valid_z), batch_size):
+        zs = valid_z[i : i + batch_size]
+        p_t = torch.from_numpy(p_norm[zs]).unsqueeze(1).repeat(1, 3, 1, 1).to(dev)
+        t_t = torch.from_numpy(t_norm[zs]).unsqueeze(1).repeat(1, 3, 1, 1).to(dev)
+        val = loss_fn(p_t, t_t).reshape(-1).detach().cpu().numpy()
+        scores.extend(val.tolist())
+    return float(np.mean(scores)) if scores else float("nan")
+
+
+# ==============================================================================
+# Downstream Segmentation DICE via TotalSegmentator
+# ==============================================================================
+
+TOTALSEG_ORGANS: Dict[str, int] = {
+    "spleen": 1,
+    "kidney_right": 2,
+    "kidney_left": 3,
+    "liver": 5,
+    "aorta": 52,
+    "inferior_vena_cava": 63,
+    "portal_vein_and_splenic_vein": 64,
+}
+TOTALSEG_VESSELS = ("aorta", "inferior_vena_cava", "portal_vein_and_splenic_vein")
+
+
+def compute_dice_binary(pred_mask: np.ndarray, gt_mask: np.ndarray) -> float:
+    p_sum = int(np.sum(pred_mask))
+    g_sum = int(np.sum(gt_mask))
+    if p_sum == 0 and g_sum == 0:
+        return 1.0
+    if p_sum == 0 or g_sum == 0:
+        return 0.0
+    inter = int(np.sum(pred_mask & gt_mask))
+    return float(2.0 * inter / (p_sum + g_sum))
+
+
+def run_totalsegmentator_dhw(
+    vol_dhw_hu: np.ndarray,
+    affine: np.ndarray,
+    fast: bool = True,
+    device: str = "gpu",
+) -> np.ndarray:
+    """Run TotalSegmentator on a (D, H, W) HU volume and return integer label map in (D, H, W)."""
+    import nibabel as nib
+    from totalsegmentator.python_api import totalsegmentator
+
+    vol_whd = np.transpose(vol_dhw_hu.astype(np.float32), (2, 1, 0))
+    nii_in = nib.Nifti1Image(vol_whd, affine)
+    seg_nii = totalsegmentator(nii_in, output=None, task="total", fast=fast, quiet=True, device=device)
+    seg_whd = np.asarray(seg_nii.get_fdata(), dtype=np.int16)
+    return np.transpose(seg_whd, (2, 1, 0)).copy()
+
+
+def evaluate_totalseg_dice(
+    pred_hu: np.ndarray,
+    gt_hu: np.ndarray,
+    affine: np.ndarray,
+    gt_cache_path: Optional[str] = None,
+    fast: bool = True,
+    device: str = "gpu",
+) -> Dict[str, float]:
+    """
+    Run TotalSegmentator on both predicted and GT CECT volumes (with disk caching for GT)
+    and compute organ/vessel Dice Similarity Coefficients.
+    """
+    try:
+        import totalsegmentator  # noqa: F401
+    except ImportError:
+        return {}
+
+    if gt_cache_path and os.path.isfile(gt_cache_path):
+        seg_gt = np.load(gt_cache_path)["seg"]
+    else:
+        seg_gt = run_totalsegmentator_dhw(gt_hu, affine=affine, fast=fast, device=device)
+        if gt_cache_path:
+            os.makedirs(os.path.dirname(gt_cache_path), exist_ok=True)
+            np.savez_compressed(gt_cache_path, seg=seg_gt)
+
+    seg_pred = run_totalsegmentator_dhw(pred_hu, affine=affine, fast=fast, device=device)
+
+    out: Dict[str, float] = {}
+    all_dices = []
+    vessel_dices = []
+    for name, lid in TOTALSEG_ORGANS.items():
+        g_m = seg_gt == lid
+        if not np.any(g_m):
+            continue
+        p_m = seg_pred == lid
+        d = compute_dice_binary(p_m, g_m)
+        out[f"dice_{name}"] = d
+        all_dices.append(d)
+        if name in TOTALSEG_VESSELS:
+            vessel_dices.append(d)
+
+    out["dice_mean_organs"] = float(np.mean(all_dices)) if all_dices else float("nan")
+    out["dice_mean_vessels"] = float(np.mean(vessel_dices)) if vessel_dices else float("nan")
     return out
