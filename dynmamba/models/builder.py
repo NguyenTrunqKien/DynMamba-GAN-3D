@@ -32,6 +32,8 @@ def build_generator(cfg: Dict, allow_fallback: bool = False) -> nn.Module:
     else:
         raise ValueError(f"Unsupported model_type: {mtype}")
     init_weights(net_g, init_type="normal", init_gain=0.02)
+    if hasattr(net_g, "reset_output_head"):
+        net_g.reset_output_head()
     return net_g
 
 

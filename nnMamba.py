@@ -277,6 +277,7 @@ class DynMambaGenerator3D(nn.Module):
 
         self.out_refine = DoubleConv(channels, channels)
         self.out_head = nn.Conv3d(channels, out_ch, kernel_size=1, bias=True)
+        self.reset_output_head()
 
         if self.use_phase_cond:
             self.phase_emb = nn.Embedding(num_phases, phase_emb_dim)
@@ -284,6 +285,13 @@ class DynMambaGenerator3D(nn.Module):
             self.film_d5 = PhaseFiLM3D(phase_emb_dim, channels * 4)
             self.film_d6 = PhaseFiLM3D(phase_emb_dim, channels * 2)
             self.film_d7 = PhaseFiLM3D(phase_emb_dim, channels)
+
+    @torch.no_grad()
+    def reset_output_head(self):
+        """Near-zero init so initial residual synthesis starts near NCCT identity (Y_hat ~ X)."""
+        nn.init.normal_(self.out_head.weight, mean=0.0, std=1e-3)
+        if self.out_head.bias is not None:
+            nn.init.zeros_(self.out_head.bias)
 
     def forward(
         self,
@@ -324,13 +332,17 @@ class DynMambaGenerator3D(nn.Module):
             c7 = self.film_d7(c7, p_emb)
 
         up_8 = self.up8(c7)
-        delta = self.out_head(self.out_refine(up_8))
+        raw_delta = self.out_head(self.out_refine(up_8))
 
         if self.residual_delta:
+            # Smooth bounded residual (+-650 HU in [-1,1]) + static air/dense-bone gate
             base = x[:, :1].expand(-1, self.out_ch, -1, -1, -1).float()
-            out = torch.clamp(base + delta.float(), -1.0, 1.0).to(delta.dtype)
+            tissue_gate = ((base > -0.50) & (base < 0.40)).float()
+            delta = 0.65 * torch.tanh(raw_delta.float()) * tissue_gate
+            out = torch.clamp(base + delta, -1.0, 1.0).to(raw_delta.dtype)
         else:
-            out = torch.tanh(delta)
+            delta = raw_delta
+            out = torch.tanh(raw_delta)
 
         if return_delta:
             return out, delta

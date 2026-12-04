@@ -76,27 +76,30 @@ class PhaseAwareLoss(nn.Module):
             loss_pix = err_pix.mean()
         total = self.lambda_pix * loss_pix
 
-        # 2. Sparsity regularization on Delta-HU (stronger on background / non-enhancing regions)
+        # 2. Asymmetric Sparsity regularization on Delta-HU:
+        #    - Suppress enhancement in non-enhancing fat/air/bone (ncct < -0.05 or ncct > 0.35)
+        #    - Suppress unphysical negative darkening (< -30 HU) inside soft tissue
+        #    - Preserve positive arterial/venous enhancement peaks without shrinkage
         if self.lambda_sparse > 0.0:
-            delta_abs = torch.abs(pred_f - ncct_f)
-            if roi_mask is not None:
-                fg = (roi_mask.float() > 0).float()
-                sp_w = 2.0 * (1.0 - fg) + 0.25 * fg
-                loss_sparse = (delta_abs * sp_w).mean()
-            else:
-                loss_sparse = delta_abs.mean()
+            delta = pred_f - ncct_f
+            non_enh_mask = ((ncct_f < -0.05) | (ncct_f > 0.35)).float()
+            soft_mask = 1.0 - non_enh_mask
+            loss_bg = (torch.abs(delta) * non_enh_mask).mean()
+            loss_neg = (F.relu(-delta - 0.03) * soft_mask).mean()
+            loss_sparse = loss_bg + loss_neg
             total = total + self.lambda_sparse * loss_sparse
         else:
             loss_sparse = pred_f.new_zeros(())
 
-        # 3. Anti-collapse phase separation loss (ensures distinct phase contrast on same NCCT)
+        # 3. Enhancement-focused Phase Separation loss (prevents FiLM collapse on enhancing regions)
         if self.lambda_sep > 0.0 and pred_alt is not None:
             diff_p = torch.abs(pred_f - pred_alt.float())
-            if roi_mask is not None and torch.any(roi_mask > 0):
-                fg = (roi_mask.float() > 0).float()
-                mean_sep = (diff_p * fg).sum(dim=(1, 2, 3, 4)) / torch.clamp(fg.sum(dim=(1, 2, 3, 4)), min=1.0)
-            else:
-                mean_sep = diff_p.mean(dim=(1, 2, 3, 4))
+            gt_enh = torch.abs(target_f - ncct_f)
+            soft_tissue = ((ncct_f >= -0.05) & (ncct_f <= 0.35)).float()
+            enh_weight = (gt_enh + 0.01) * soft_tissue
+            mean_sep = (diff_p * enh_weight).sum(dim=(1, 2, 3, 4)) / torch.clamp(
+                enh_weight.sum(dim=(1, 2, 3, 4)), min=1.0
+            )
             loss_sep = F.relu(self.sep_margin - mean_sep).mean()
             total = total + self.lambda_sep * loss_sep
         else:
