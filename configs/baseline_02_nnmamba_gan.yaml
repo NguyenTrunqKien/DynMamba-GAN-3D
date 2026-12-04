@@ -30,7 +30,7 @@ data:
   patches_per_volume: 16
   hu_window: [-1000.0, 1000.0]
   input_is_normalized: true
-  max_patients: 70
+  max_patients: 40
   train_ratio: 0.70
   val_ratio: 0.15
   fg_sample_prob: 0.70

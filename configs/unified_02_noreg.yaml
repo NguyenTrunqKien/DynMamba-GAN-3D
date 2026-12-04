@@ -31,7 +31,7 @@ data:
   patches_per_volume: 16
   hu_window: [-1000.0, 1000.0]
   input_is_normalized: true
-  max_patients: 70
+  max_patients: 40
   train_ratio: 0.70
   val_ratio: 0.15
   fg_sample_prob: 0.70
@@ -42,7 +42,7 @@ train:
   batch_size: 4
   grad_accum_steps: 1
   lr_g: 2.0e-4
-  lr_d: 1.0e-4
+  lr_d: 5.0e-5
   beta1: 0.5
   beta2: 0.999
   poly_power: 0.9
