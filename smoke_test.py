@@ -56,7 +56,7 @@ def main():
             lambda_pix=float(lcfg["lambda_pix"]),
             lambda_sparse=float(lcfg.get("lambda_sparse", 0.0)),
             lambda_sep=lambda_sep,
-            sep_margin=float(lcfg.get("sep_margin", 0.015)),
+            sep_margin=float(lcfg.get("sep_margin", 0.20)),
             gan_mode=str(lcfg["gan_mode"]),
         )
         if net_d is not None:

@@ -22,7 +22,7 @@ loss:
   lambda_pix: 100.0
   lambda_sparse: 5.0
   lambda_sep: 10.0
-  sep_margin: 0.025
+  sep_margin: 0.20
   roi_weight: 1.0
 
 data:

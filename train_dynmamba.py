@@ -254,7 +254,7 @@ def main():
             lambda_pix=float(lcfg.get("lambda_pix", 100.0)),
             lambda_sparse=float(lcfg.get("lambda_sparse", 0.0)),
             lambda_sep=lambda_sep,
-            sep_margin=float(lcfg.get("sep_margin", 0.015)),
+            sep_margin=float(lcfg.get("sep_margin", 0.20)),
             gan_mode=str(lcfg.get("gan_mode", "lsgan")),
             roi_weight=float(lcfg.get("roi_weight", 1.0)),
         )

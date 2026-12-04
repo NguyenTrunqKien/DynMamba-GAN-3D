@@ -277,6 +277,7 @@ class DynMambaGenerator3D(nn.Module):
 
         self.out_refine = DoubleConv(channels, channels)
         self.out_head = nn.Conv3d(channels, out_ch, kernel_size=1, bias=True)
+        self.gate_head = nn.Conv3d(channels, out_ch, kernel_size=1, bias=True) if residual_delta else None
         self.reset_output_head()
 
         if self.use_phase_cond:
@@ -292,6 +293,10 @@ class DynMambaGenerator3D(nn.Module):
         nn.init.normal_(self.out_head.weight, mean=0.0, std=1e-3)
         if self.out_head.bias is not None:
             nn.init.zeros_(self.out_head.bias)
+        if self.gate_head is not None:
+            nn.init.normal_(self.gate_head.weight, mean=0.0, std=1e-3)
+            if self.gate_head.bias is not None:
+                nn.init.zeros_(self.gate_head.bias)
 
     def forward(
         self,
@@ -332,13 +337,14 @@ class DynMambaGenerator3D(nn.Module):
             c7 = self.film_d7(c7, p_emb)
 
         up_8 = self.up8(c7)
-        raw_delta = self.out_head(self.out_refine(up_8))
+        feat_out = self.out_refine(up_8)
+        raw_delta = self.out_head(feat_out)
 
         if self.residual_delta:
-            # Smooth bounded residual (+-650 HU in [-1,1]) + static air/dense-bone gate
+            # Learned spatial enhancement gate M_p in (0, 1) without hardcoded HU thresholds
             base = x[:, :1].expand(-1, self.out_ch, -1, -1, -1).float()
-            tissue_gate = ((base > -0.50) & (base < 0.40)).float()
-            delta = 0.65 * torch.tanh(raw_delta.float()) * tissue_gate
+            gate = torch.sigmoid(self.gate_head(feat_out).float())
+            delta = gate * raw_delta.float()
             out = torch.clamp(base + delta, -1.0, 1.0).to(raw_delta.dtype)
         else:
             delta = raw_delta
