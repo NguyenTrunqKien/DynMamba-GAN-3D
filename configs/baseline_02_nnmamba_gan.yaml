@@ -1,16 +1,17 @@
-# Ablation 04 (Proposed): Full 3D DynMamba-GAN (+ 3D PatchGAN + L_dyn + Delta-HU residual)
-experiment_name: "ablation_04_dynmamba_gan_full"
+# Baseline 02: Original 3D nnMamba-GAN (Single-Phase, no Phase-FiLM)
+# Run separately with: --phase ap | --phase pvp | --phase dp
+experiment_name: "baseline_02_nnmamba_gan"
 seed: 42
 
 model:
   model_type: "dynmamba3d"
   in_ch: 1
-  out_ch: 3
+  out_ch: 1
   channels: 16
   blocks: 2
   residual_delta: true
+  use_phase_cond: false
   use_gan: true
-  disc_in_ch: 4
   disc_ndf: 32
   disc_n_layers: 3
 
@@ -18,13 +19,17 @@ loss:
   gan_mode: "lsgan"
   lambda_adv: 1.0
   lambda_pix: 100.0
-  lambda_dyn: 30.0
+  lambda_sparse: 0.0
+  lambda_sep: 0.0
+  sep_margin: 0.015
   roi_weight: 1.0
 
 data:
+  phase: "pvp"
   patch_size: [32, 128, 128]
   patches_per_volume: 16
   hu_window: [-1000.0, 1000.0]
+  input_is_normalized: true
   max_patients: 70
   train_ratio: 0.70
   val_ratio: 0.15
@@ -33,8 +38,8 @@ data:
 
 train:
   epochs: 20
-  batch_size: 2
-  grad_accum_steps: 2
+  batch_size: 4
+  grad_accum_steps: 1
   lr_g: 2.0e-4
   lr_d: 1.0e-4
   beta1: 0.5

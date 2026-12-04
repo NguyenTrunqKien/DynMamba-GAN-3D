@@ -1,16 +1,18 @@
-# Ablation 03: 3D nnMamba-GAN (with 3D PatchGAN, without L_dyn)
-experiment_name: "ablation_03_nnmamba_gan_nodyn"
+# Unified 01 (Ablation): Phase-Conditioned 3D DynMamba-GAN WITHOUT Delta-HU residual (Direct tanh)
+experiment_name: "unified_01_direct"
 seed: 42
 
 model:
   model_type: "dynmamba3d"
   in_ch: 1
-  out_ch: 3
+  out_ch: 1
   channels: 16
   blocks: 2
-  residual_delta: true
+  residual_delta: false
+  use_phase_cond: true
+  num_phases: 3
+  phase_emb_dim: 32
   use_gan: true
-  disc_in_ch: 4
   disc_ndf: 32
   disc_n_layers: 3
 
@@ -18,13 +20,17 @@ loss:
   gan_mode: "lsgan"
   lambda_adv: 1.0
   lambda_pix: 100.0
-  lambda_dyn: 0.0
+  lambda_sparse: 5.0
+  lambda_sep: 10.0
+  sep_margin: 0.015
   roi_weight: 1.0
 
 data:
+  phase: "all"
   patch_size: [32, 128, 128]
   patches_per_volume: 16
   hu_window: [-1000.0, 1000.0]
+  input_is_normalized: true
   max_patients: 70
   train_ratio: 0.70
   val_ratio: 0.15
@@ -33,8 +39,8 @@ data:
 
 train:
   epochs: 20
-  batch_size: 2
-  grad_accum_steps: 2
+  batch_size: 4
+  grad_accum_steps: 1
   lr_g: 2.0e-4
   lr_d: 1.0e-4
   beta1: 0.5

@@ -4,12 +4,23 @@ import torch.nn as nn
 
 class PatchGAN3D(nn.Module):
     """
-    3D Joint Multi-Phase PatchGAN Discriminator.
-    Takes 4 concatenated 3D channels: [NCCT, AP, PVP, DP] -> patch logits (no sigmoid, for LSGAN).
+    3D PatchGAN Discriminator for NCCT -> CECT synthesis.
+    Supports:
+    - Single-phase mode (use_phase_cond=False): 2-channel [NCCT, Y_p]
+    - Unified Phase-Conditioned mode (use_phase_cond=True): 2-channel [NCCT, Y_p] + Projection Discriminator
+      conditioned on phase_id in {0: AP, 1: PVP, 2: DP}.
     """
 
-    def __init__(self, in_ch: int = 4, ndf: int = 32, n_layers: int = 3):
+    def __init__(
+        self,
+        in_ch: int = 2,
+        ndf: int = 32,
+        n_layers: int = 3,
+        use_phase_cond: bool = False,
+        num_phases: int = 3,
+    ):
         super().__init__()
+        self.use_phase_cond = use_phase_cond
         kw = 4
         padw = 1
         layers = [
@@ -29,23 +40,37 @@ class PatchGAN3D(nn.Module):
 
         nf_mult_prev = nf_mult
         nf_mult = min(2**n_layers, 8)
+        feat_ch = ndf * nf_mult
         layers.extend([
-            nn.Conv3d(ndf * nf_mult_prev, ndf * nf_mult, kernel_size=kw, stride=1, padding=padw, bias=False),
-            nn.InstanceNorm3d(ndf * nf_mult, affine=True),
+            nn.Conv3d(ndf * nf_mult_prev, feat_ch, kernel_size=kw, stride=1, padding=padw, bias=False),
+            nn.InstanceNorm3d(feat_ch, affine=True),
             nn.LeakyReLU(0.2, inplace=True),
-            nn.Conv3d(ndf * nf_mult, 1, kernel_size=kw, stride=1, padding=padw),
         ])
 
-        self.model = nn.Sequential(*layers)
+        self.features = nn.Sequential(*layers)
+        self.head = nn.Conv3d(feat_ch, 1, kernel_size=kw, stride=1, padding=padw)
+        if self.use_phase_cond:
+            self.phase_proj = nn.Embedding(num_phases, feat_ch)
+            nn.init.zeros_(self.phase_proj.weight)
 
-    def forward(self, ncct: torch.Tensor, cect_3phases: torch.Tensor) -> torch.Tensor:
-        """
-        Args:
-            ncct: (B, 1, D, H, W)
-            cect_3phases: (B, 3, D, H, W) ordered [AP, PVP, DP]
-        """
-        x = torch.cat([ncct, cect_3phases], dim=1)
-        return self.model(x)
+    def forward(
+        self,
+        ncct: torch.Tensor,
+        cect: torch.Tensor,
+        phase_id: torch.Tensor = None,
+    ) -> torch.Tensor:
+        x = torch.cat([ncct, cect], dim=1)
+        feat = self.features(x)
+        logits = self.head(feat)
+        if self.use_phase_cond:
+            if phase_id is None:
+                phase_id = torch.zeros((x.shape[0],), dtype=torch.long, device=x.device)
+            proj = self.phase_proj(phase_id.long())[:, :, None, None, None]
+            # Pool spatial match to match head output spatial shape via adaptive avg pool
+            proj_score = (feat * proj).sum(dim=1, keepdim=True)
+            proj_score = torch.nn.functional.adaptive_avg_pool3d(proj_score, logits.shape[2:])
+            logits = logits + proj_score
+        return logits
 
 
 def init_weights(net: nn.Module, init_type: str = "normal", init_gain: float = 0.02) -> None:

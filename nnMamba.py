@@ -25,7 +25,6 @@ class _FallbackSSM3D(nn.Module):
         self.out_proj = nn.Linear(inner, d_model, bias=False)
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
-        # x: (B, L, C)
         L = x.shape[1]
         x_proj, gate = self.in_proj(x).chunk(2, dim=-1)
         x_conv = self.dw_conv(x_proj.transpose(1, 2))[..., :L].transpose(1, 2)
@@ -204,20 +203,42 @@ class Attentionlayer(nn.Module):
         return att.unsqueeze(-1)
 
 
+class PhaseFiLM3D(nn.Module):
+    """Lightweight Feature-wise Linear Modulation conditioned on contrast phase embedding."""
+
+    def __init__(self, emb_dim: int, num_channels: int):
+        super().__init__()
+        self.proj = nn.Linear(emb_dim, num_channels * 2)
+        # Initialize near identity: (1 + 0) * feat + 0
+        nn.init.zeros_(self.proj.weight)
+        nn.init.zeros_(self.proj.bias)
+
+    def forward(self, feat: torch.Tensor, phase_emb: torch.Tensor) -> torch.Tensor:
+        gamma, beta = self.proj(phase_emb).chunk(2, dim=1)
+        gamma = gamma[..., None, None, None]
+        beta = beta[..., None, None, None]
+        return feat * (1.0 + gamma) + beta
+
+
 class DynMambaGenerator3D(nn.Module):
     """
-    Unified 3D DynMamba Generator for single-forward multi-phase CECT synthesis (AP, PVP, DP) from NCCT.
-    Default lightweight config for Kaggle T4: channels=16, blocks=2, patch=32x128x128.
+    3D Generator for NCCT -> CECT synthesis:
+    - Single-Phase baseline mode (use_phase_cond=False, out_ch=1): pure nnMamba / 3D U-Net without FiLM.
+    - Unified Phase-Conditioned mode (use_phase_cond=True, out_ch=1): 1 shared network synthesizing
+      AP (0), PVP (1), or DP (2) conditioned via Phase-FiLM + linear Delta-HU head.
     """
 
     def __init__(
         self,
         in_ch: int = 1,
-        out_ch: int = 3,
+        out_ch: int = 1,
         channels: int = 16,
         blocks: int = 2,
         residual_delta: bool = True,
         use_mamba: bool = True,
+        use_phase_cond: bool = False,
+        num_phases: int = 3,
+        phase_emb_dim: int = 32,
         allow_fallback: bool = False,
     ):
         super().__init__()
@@ -227,6 +248,7 @@ class DynMambaGenerator3D(nn.Module):
         self.blocks = blocks
         self.residual_delta = residual_delta
         self.use_mamba = use_mamba
+        self.use_phase_cond = use_phase_cond
 
         def _make_mamba(dim):
             if not use_mamba:
@@ -253,12 +275,28 @@ class DynMambaGenerator3D(nn.Module):
         self.conv7 = DoubleConv(channels * 3, channels)
         self.up8 = nn.Upsample(scale_factor=2, mode='trilinear', align_corners=False)
 
-        # Replaced legacy conv8(DoubleConv -> Norm+ReLU) with refine + linear 1x1 head
-        # so positive/negative delta-HU values are not clipped by ReLU or shifted by Norm.
         self.out_refine = DoubleConv(channels, channels)
         self.out_head = nn.Conv3d(channels, out_ch, kernel_size=1, bias=True)
 
-    def forward(self, x: torch.Tensor, return_delta: bool = False):
+        if self.use_phase_cond:
+            self.phase_emb = nn.Embedding(num_phases, phase_emb_dim)
+            self.film_bot = PhaseFiLM3D(phase_emb_dim, channels * 8)
+            self.film_d5 = PhaseFiLM3D(phase_emb_dim, channels * 4)
+            self.film_d6 = PhaseFiLM3D(phase_emb_dim, channels * 2)
+            self.film_d7 = PhaseFiLM3D(phase_emb_dim, channels)
+
+    def forward(
+        self,
+        x: torch.Tensor,
+        phase_id: torch.Tensor = None,
+        return_delta: bool = False,
+    ):
+        p_emb = None
+        if self.use_phase_cond:
+            if phase_id is None:
+                phase_id = torch.zeros((x.shape[0],), dtype=torch.long, device=x.device)
+            p_emb = self.phase_emb(phase_id.long())
+
         c1 = self.in_conv(x)
         scale_f1 = self.att1(self.pooling(c1).reshape(c1.shape[0], c1.shape[1])).reshape(c1.shape[0], c1.shape[1], 1, 1, 1)
         c2 = self.layer1(c1)
@@ -267,21 +305,28 @@ class DynMambaGenerator3D(nn.Module):
         c3 = self.layer2(c2)
         scale_f3 = self.att3(self.pooling(c3).reshape(c3.shape[0], c3.shape[1])).reshape(c3.shape[0], c3.shape[1], 1, 1, 1)
         c4 = self.layer3(c3)
+        if p_emb is not None:
+            c4 = self.film_bot(c4, p_emb)
 
         up_5 = self.up5(c4)
-        merge5 = torch.cat([up_5, c3 * scale_f3], dim=1)
-        c5 = self.conv5(merge5)
-        up_6 = self.up6(c5)
-        merge6 = torch.cat([up_6, c2 * scale_f2], dim=1)
-        c6 = self.conv6(merge6)
-        up_7 = self.up7(c6)
-        merge7 = torch.cat([up_7, c1 * scale_f1], dim=1)
-        c7 = self.conv7(merge7)
-        up_8 = self.up8(c7)
+        c5 = self.conv5(torch.cat([up_5, c3 * scale_f3], dim=1))
+        if p_emb is not None:
+            c5 = self.film_d5(c5, p_emb)
 
+        up_6 = self.up6(c5)
+        c6 = self.conv6(torch.cat([up_6, c2 * scale_f2], dim=1))
+        if p_emb is not None:
+            c6 = self.film_d6(c6, p_emb)
+
+        up_7 = self.up7(c6)
+        c7 = self.conv7(torch.cat([up_7, c1 * scale_f1], dim=1))
+        if p_emb is not None:
+            c7 = self.film_d7(c7, p_emb)
+
+        up_8 = self.up8(c7)
         delta = self.out_head(self.out_refine(up_8))
+
         if self.residual_delta:
-            # Compute clamped synthesis in float32 for AMP fp16 numerical stability
             base = x[:, :1].expand(-1, self.out_ch, -1, -1, -1).float()
             out = torch.clamp(base + delta.float(), -1.0, 1.0).to(delta.dtype)
         else:
@@ -293,9 +338,17 @@ class DynMambaGenerator3D(nn.Module):
 
 
 class UNet3DGenerator(DynMambaGenerator3D):
-    """Fair 3D U-Net Res-Backbone baseline (identical to DynMambaGenerator3D with use_mamba=False)."""
+    """Fair 3D U-Net Res-Backbone baseline (no Mamba, no Phase-FiLM by default)."""
 
-    def __init__(self, in_ch: int = 1, out_ch: int = 3, channels: int = 16, blocks: int = 2, residual_delta: bool = True):
+    def __init__(
+        self,
+        in_ch: int = 1,
+        out_ch: int = 1,
+        channels: int = 16,
+        blocks: int = 2,
+        residual_delta: bool = True,
+        use_phase_cond: bool = False,
+    ):
         super().__init__(
             in_ch=in_ch,
             out_ch=out_ch,
@@ -303,6 +356,7 @@ class UNet3DGenerator(DynMambaGenerator3D):
             blocks=blocks,
             residual_delta=residual_delta,
             use_mamba=False,
+            use_phase_cond=use_phase_cond,
             allow_fallback=True,
         )
 
@@ -310,7 +364,7 @@ class UNet3DGenerator(DynMambaGenerator3D):
 class nnMambaSeg(DynMambaGenerator3D):
     """Backward-compatible alias preserving legacy signature."""
 
-    def __init__(self, in_ch=1, channels=16, blocks=2, number_classes=3, residual_delta=True, allow_fallback=False):
+    def __init__(self, in_ch=1, channels=16, blocks=2, number_classes=1, residual_delta=True, allow_fallback=False):
         super().__init__(
             in_ch=in_ch,
             out_ch=number_classes,
@@ -318,14 +372,6 @@ class nnMambaSeg(DynMambaGenerator3D):
             blocks=blocks,
             residual_delta=residual_delta,
             use_mamba=True,
+            use_phase_cond=False,
             allow_fallback=allow_fallback,
         )
-
-
-if __name__ == "__main__":
-    device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
-    model = DynMambaGenerator3D(in_ch=1, out_ch=3, channels=16, blocks=2, allow_fallback=True).to(device)
-    x = torch.zeros((1, 1, 32, 128, 128), device=device)
-    y = model(x)
-    n_params = sum(p.numel() for p in model.parameters())
-    print(f"Output shape: {y.shape}, Params: {n_params:,} ({n_params/1e6:.3f}M)")

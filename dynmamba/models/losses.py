@@ -2,6 +2,7 @@ from typing import Dict, Optional, Tuple
 
 import torch
 import torch.nn as nn
+import torch.nn.functional as F
 
 
 class GANLoss3D(nn.Module):
@@ -23,86 +24,85 @@ class GANLoss3D(nn.Module):
         return self.loss(pred_f32, target)
 
 
-class InterPhaseDynamicsLoss(nn.Module):
+class PhaseAwareLoss(nn.Module):
     """
-    Core multi-phase novelty loss (L_dyn):
-    Enforces inter-phase contrast wash-in / wash-out differences (PVP - AP) and (DP - PVP)
-    on Delta-HU fields to match the ground-truth Time-Attenuation Curve (TAC).
-    """
-
-    def __init__(self, roi_weight: float = 1.0):
-        super().__init__()
-        self.roi_weight = float(roi_weight)
-
-    def forward(
-        self,
-        pred_3p: torch.Tensor,
-        target_3p: torch.Tensor,
-        ncct: torch.Tensor,
-        roi_mask: Optional[torch.Tensor] = None,
-    ) -> torch.Tensor:
-        # Compute in float32 to avoid AMP fp16 precision loss on inter-phase differences
-        ncct_f = ncct.float()
-        delta_pred = pred_3p.float() - ncct_f
-        delta_gt = target_3p.float() - ncct_f
-
-        # Channels: 0=AP, 1=PVP, 2=DP
-        diff_pred_1 = delta_pred[:, 1:2] - delta_pred[:, 0:1]  # PVP - AP
-        diff_gt_1 = delta_gt[:, 1:2] - delta_gt[:, 0:1]
-
-        diff_pred_2 = delta_pred[:, 2:3] - delta_pred[:, 1:2]  # DP - PVP
-        diff_gt_2 = delta_gt[:, 2:3] - delta_gt[:, 1:2]
-
-        err = torch.abs(diff_pred_1 - diff_gt_1) + torch.abs(diff_pred_2 - diff_gt_2)
-
-        if roi_mask is not None and self.roi_weight > 1.0:
-            weight = 1.0 + (self.roi_weight - 1.0) * (roi_mask.float() > 0).float()
-            return (err * weight).mean()
-        return err.mean()
-
-
-class DynMambaLoss(nn.Module):
-    """
-    Composite Generator objective for 3D DynMamba-GAN:
-        L_G = lambda_adv * L_adv + lambda_pix * L_L1 + lambda_dyn * L_dyn
+    Composite Generator objective for both Single-Phase Baselines and Unified Phase-Conditioned 3D DynMamba-GAN:
+        L_G = lambda_adv * L_adv + lambda_pix * L_L1 + lambda_sparse * L_sparse + lambda_sep * L_sep
+    - L_sparse: enforces sparsity of Delta-HU outside enhancing soft-tissue regions.
+    - L_sep: anti-collapse margin regularizer ensuring distinct phase-conditioned responses (AP vs PVP vs DP)
+      on the same NCCT anatomy.
     """
 
     def __init__(
         self,
         lambda_adv: float = 1.0,
         lambda_pix: float = 100.0,
-        lambda_dyn: float = 30.0,
+        lambda_sparse: float = 0.0,
+        lambda_sep: float = 0.0,
+        sep_margin: float = 0.015,
         gan_mode: str = "lsgan",
         roi_weight: float = 1.0,
     ):
         super().__init__()
         self.lambda_adv = float(lambda_adv)
         self.lambda_pix = float(lambda_pix)
-        self.lambda_dyn = float(lambda_dyn)
+        self.lambda_sparse = float(lambda_sparse)
+        self.lambda_sep = float(lambda_sep)
+        self.sep_margin = float(sep_margin)
+        self.roi_weight = float(roi_weight)
         self.gan_loss = GANLoss3D(gan_mode=gan_mode)
-        self.dyn_loss = InterPhaseDynamicsLoss(roi_weight=roi_weight)
 
     def forward(
         self,
-        pred_3p: torch.Tensor,
-        target_3p: torch.Tensor,
+        pred_1p: torch.Tensor,
+        target_1p: torch.Tensor,
         ncct: torch.Tensor,
         disc_pred_fake: Optional[torch.Tensor] = None,
+        pred_alt: Optional[torch.Tensor] = None,
         use_adv: bool = True,
         roi_mask: Optional[torch.Tensor] = None,
     ) -> Tuple[torch.Tensor, Dict[str, float]]:
-        pred_f = pred_3p.float()
-        target_f = target_3p.float()
+        pred_f = pred_1p.float()
+        target_f = target_1p.float()
+        ncct_f = ncct.float()
 
-        loss_pix = torch.abs(pred_f - target_f).mean()
+        # 1. Pixel L1 reconstruction
+        err_pix = torch.abs(pred_f - target_f)
+        if roi_mask is not None and self.roi_weight > 1.0:
+            fg = (roi_mask.float() > 0).float()
+            w = 1.0 + (self.roi_weight - 1.0) * fg
+            loss_pix = (err_pix * w).mean()
+        else:
+            loss_pix = err_pix.mean()
         total = self.lambda_pix * loss_pix
 
-        if self.lambda_dyn > 0.0:
-            loss_dyn = self.dyn_loss(pred_f, target_f, ncct, roi_mask=roi_mask)
-            total = total + self.lambda_dyn * loss_dyn
+        # 2. Sparsity regularization on Delta-HU (stronger on background / non-enhancing regions)
+        if self.lambda_sparse > 0.0:
+            delta_abs = torch.abs(pred_f - ncct_f)
+            if roi_mask is not None:
+                fg = (roi_mask.float() > 0).float()
+                sp_w = 2.0 * (1.0 - fg) + 0.25 * fg
+                loss_sparse = (delta_abs * sp_w).mean()
+            else:
+                loss_sparse = delta_abs.mean()
+            total = total + self.lambda_sparse * loss_sparse
         else:
-            loss_dyn = pred_f.new_zeros(())
+            loss_sparse = pred_f.new_zeros(())
 
+        # 3. Anti-collapse phase separation loss (ensures distinct phase contrast on same NCCT)
+        if self.lambda_sep > 0.0 and pred_alt is not None:
+            diff_p = torch.abs(pred_f - pred_alt.float())
+            if roi_mask is not None and torch.any(roi_mask > 0):
+                fg = (roi_mask.float() > 0).float()
+                mean_sep = (diff_p * fg).sum(dim=(1, 2, 3, 4)) / torch.clamp(fg.sum(dim=(1, 2, 3, 4)), min=1.0)
+            else:
+                mean_sep = diff_p.mean(dim=(1, 2, 3, 4))
+            loss_sep = F.relu(self.sep_margin - mean_sep).mean()
+            total = total + self.lambda_sep * loss_sep
+        else:
+            loss_sep = pred_f.new_zeros(())
+
+        # 4. Adversarial PatchGAN loss
         if use_adv and self.lambda_adv > 0.0 and disc_pred_fake is not None:
             loss_adv = self.gan_loss(disc_pred_fake, target_is_real=True)
             total = total + self.lambda_adv * loss_adv
@@ -112,7 +112,8 @@ class DynMambaLoss(nn.Module):
         stats = {
             "g_total": float(total.detach().item()),
             "g_pix": float(loss_pix.detach().item()),
-            "g_dyn": float(loss_dyn.detach().item()),
+            "g_sparse": float(loss_sparse.detach().item()),
+            "g_sep": float(loss_sep.detach().item()),
             "g_adv": float(loss_adv.detach().item()),
         }
         return total, stats

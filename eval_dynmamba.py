@@ -10,7 +10,7 @@ import torch
 import yaml
 from torch.utils.data import DataLoader
 
-from dynmamba.data.mct_dataset import MCTVolumeDataset, discover_and_split_patients, norm_to_hu
+from dynmamba.data.mct_dataset import MCTPhaseVolumeDataset, discover_and_split_patients, norm_to_hu
 from dynmamba.models.builder import build_generator, sliding_window_infer_3d
 from dynmamba.utils.metrics_q1 import (
     SOFT_WINDOW_HU,
@@ -22,11 +22,12 @@ from dynmamba.utils.seed import seed_everything
 
 
 def parse_args():
-    parser = argparse.ArgumentParser(description="Evaluate 3D DynMamba-GAN on MCT-LTDiag test split (Q1 Dual-Window Standard)")
+    parser = argparse.ArgumentParser(description="Evaluate 3D DynMamba-GAN / Baselines on MCT-LTDiag test split")
     parser.add_argument("--config", type=str, required=True, help="Path to YAML config")
     parser.add_argument("--checkpoint", type=str, required=True, help="Path to best.pt or last.pt")
     parser.add_argument("--data_root", type=str, required=True, help="Root directory of MCT-LTDiag")
     parser.add_argument("--output_dir", type=str, required=True, help="Directory to write eval CSV/JSON")
+    parser.add_argument("--phase", type=str, default=None, help="Phase mode: ap | pvp | dp (single) or all (unified)")
     parser.add_argument("--max_patients", type=int, default=None, help="Max patients in TRAIN split (val & test kept intact)")
     parser.add_argument("--seed", type=int, default=None, help="Override seed")
     parser.add_argument("--allow_fallback", action="store_true", help="Allow fallback SSM when mamba_ssm missing")
@@ -39,6 +40,8 @@ def main():
         cfg = yaml.safe_load(f)
     if args.seed is not None:
         cfg["seed"] = int(args.seed)
+    if args.phase is not None:
+        cfg["data"]["phase"] = str(args.phase).lower()
     if args.max_patients is not None:
         cfg["data"]["max_patients"] = int(args.max_patients)
 
@@ -47,6 +50,10 @@ def main():
     os.makedirs(args.output_dir, exist_ok=True)
 
     dcfg = cfg["data"]
+    mcfg = cfg["model"]
+    phase_mode = str(dcfg.get("phase", "all")).lower()
+    use_phase_cond = bool(mcfg.get("use_phase_cond", False))
+
     splits = discover_and_split_patients(
         data_root=args.data_root,
         max_patients=dcfg.get("max_patients"),
@@ -58,8 +65,9 @@ def main():
     hu_min, hu_max = hu_window
     patch_size = tuple(int(x) for x in dcfg.get("patch_size", [32, 128, 128]))
 
-    test_ds = MCTVolumeDataset(
+    test_ds = MCTPhaseVolumeDataset(
         splits["test"],
+        phase=phase_mode,
         hu_window=hu_window,
         input_is_normalized=bool(dcfg.get("input_is_normalized", True)),
     )
@@ -77,53 +85,57 @@ def main():
         torch.cuda.reset_peak_memory_stats(device)
 
     per_case_rows: List[Dict[str, object]] = []
-    phase_names = ["AP", "PVP", "DP"]
+    per_phase_buckets: Dict[str, Dict[str, List[float]]] = {}
 
     for batch in test_loader:
-        pid = batch["patient_id"][0]
-        subtype = batch["subtype"][0]
+        pid = str(batch["patient_id"][0])
+        subtype = str(batch["subtype"][0])
+        pname = str(batch["phase_name"][0]).upper()
+        phase_id = int(batch["phase_id"][0]) if use_phase_cond else None
+
         ncct = batch["ncct"].to(device)
-        cect = batch["cect"].to(device)
+        target = batch["target"].to(device)
         liver_mask: Optional[np.ndarray] = batch["liver_mask"].numpy()[0, 0] > 0 if "liver_mask" in batch else None
         tumor_mask: Optional[np.ndarray] = batch["tumor_mask"].numpy()[0, 0] > 0 if "tumor_mask" in batch else None
 
         t0 = time.time()
-        pred = sliding_window_infer_3d(net_g, ncct, patch_size=patch_size, overlap=(8, 32, 32), use_amp=use_amp)
+        pred = sliding_window_infer_3d(
+            net_g, ncct, phase_id=phase_id, patch_size=patch_size, overlap=(8, 32, 32), use_amp=use_amp
+        )
         if device.type == "cuda":
             torch.cuda.synchronize()
         infer_sec = time.time() - t0
 
-        ncct_hu = norm_to_hu(ncct.cpu().numpy()[0, 0], hu_min, hu_max)
-        pred_hu = norm_to_hu(pred.cpu().numpy()[0], hu_min, hu_max)
-        gt_hu = norm_to_hu(cect.cpu().numpy()[0], hu_min, hu_max)
+        pred_hu = norm_to_hu(pred.cpu().numpy()[0, 0], hu_min, hu_max)
+        gt_hu = norm_to_hu(target.cpu().numpy()[0, 0], hu_min, hu_max)
+        body_mask = build_clean_body_mask(gt_hu)
 
-        row: Dict[str, object] = {"patient_id": pid, "subtype": subtype, "infer_sec": round(infer_sec, 4)}
+        dw = evaluate_dual_window_metrics(pred_hu, gt_hu, body_mask)
+        row: Dict[str, object] = {
+            "patient_id": pid,
+            "subtype": subtype,
+            "phase": pname,
+            "infer_sec": round(infer_sec, 4),
+            **dw,
+        }
+
+        if liver_mask is not None and np.any(liver_mask):
+            lm = evaluate_window_metrics(pred_hu, gt_hu, liver_mask, *SOFT_WINDOW_HU)
+            row["liver_mae"] = lm["mae"]
+            row["liver_psnr"] = lm["psnr"]
+            row["liver_ssim"] = lm["ssim"]
         if tumor_mask is not None and np.any(tumor_mask):
-            row["tac_gt_NC"] = float(np.mean(ncct_hu[tumor_mask]))
-            row["tac_pred_NC"] = float(np.mean(ncct_hu[tumor_mask]))
-
-        for idx, pname in enumerate(phase_names):
-            # Clean Body Mask Omega_B from ground truth
-            body_mask = build_clean_body_mask(gt_hu[idx])
-            dw = evaluate_dual_window_metrics(pred_hu[idx], gt_hu[idx], body_mask)
-            for mk, mv in dw.items():
-                row[f"{pname}_{mk}"] = mv
-
-            # Tier 4A/4B ROI metrics inside Soft-Tissue Window [-200, 300] HU
-            if liver_mask is not None and np.any(liver_mask):
-                lm = evaluate_window_metrics(pred_hu[idx], gt_hu[idx], liver_mask, *SOFT_WINDOW_HU)
-                row[f"{pname}_liver_mae"] = lm["mae"]
-                row[f"{pname}_liver_psnr"] = lm["psnr"]
-                row[f"{pname}_liver_ssim"] = lm["ssim"]
-            if tumor_mask is not None and np.any(tumor_mask):
-                tm = evaluate_window_metrics(pred_hu[idx], gt_hu[idx], tumor_mask, *SOFT_WINDOW_HU)
-                row[f"{pname}_tumor_mae"] = tm["mae"]
-                row[f"{pname}_tumor_psnr"] = tm["psnr"]
-                row[f"{pname}_tumor_ssim"] = tm["ssim"]
-                row[f"tac_gt_{pname}"] = float(np.mean(gt_hu[idx][tumor_mask]))
-                row[f"tac_pred_{pname}"] = float(np.mean(pred_hu[idx][tumor_mask]))
+            tm = evaluate_window_metrics(pred_hu, gt_hu, tumor_mask, *SOFT_WINDOW_HU)
+            row["tumor_mae"] = tm["mae"]
+            row["tumor_psnr"] = tm["psnr"]
+            row["tumor_ssim"] = tm["ssim"]
 
         per_case_rows.append(row)
+
+        bucket = per_phase_buckets.setdefault(pname, {})
+        for k, v in row.items():
+            if isinstance(v, (int, float)) and not np.isnan(float(v)):
+                bucket.setdefault(k, []).append(float(v))
 
     csv_path = os.path.join(args.output_dir, "test_per_case.csv")
     if per_case_rows:
@@ -133,25 +145,23 @@ def main():
             writer.writeheader()
             writer.writerows(per_case_rows)
 
-    numeric_keys = [k for k in per_case_rows[0].keys() if k not in ("patient_id", "subtype")] if per_case_rows else []
-    mean_metrics: Dict[str, float] = {}
-    std_metrics: Dict[str, float] = {}
-    for k in numeric_keys:
-        vals = [float(r[k]) for r in per_case_rows if k in r and not np.isnan(float(r[k]))]
-        if vals:
-            mean_metrics[k] = round(float(np.mean(vals)), 4)
-            std_metrics[k] = round(float(np.std(vals)), 4)
+    phase_summary: Dict[str, Dict[str, Dict[str, float]]] = {}
+    for pname, metrics_dict in sorted(per_phase_buckets.items()):
+        phase_summary[pname] = {
+            "mean": {k: round(float(np.mean(vs)), 4) for k, vs in metrics_dict.items()},
+            "std": {k: round(float(np.std(vs)), 4) for k, vs in metrics_dict.items()},
+        }
 
     summary = {
         "experiment_name": cfg["experiment_name"],
+        "phase_mode": phase_mode,
         "params_g": n_params_g,
         "params_g_m": round(n_params_g / 1e6, 4),
-        "num_test_cases": len(per_case_rows),
+        "num_test_pairs": len(per_case_rows),
         "peak_vram_gb": round(float(torch.cuda.max_memory_allocated(device) / (1024 ** 3)), 3)
         if device.type == "cuda"
         else 0.0,
-        "mean_metrics": mean_metrics,
-        "std_metrics": std_metrics,
+        "per_phase_summary": phase_summary,
     }
     with open(os.path.join(args.output_dir, "eval_summary.json"), "w", encoding="utf-8") as f:
         json.dump(summary, f, indent=2)

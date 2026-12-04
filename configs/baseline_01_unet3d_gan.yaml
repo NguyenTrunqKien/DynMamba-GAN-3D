@@ -1,0 +1,50 @@
+# Baseline 01: Original 3D U-Net GAN (Single-Phase, no Mamba, no Phase-FiLM)
+# Run separately with: --phase ap | --phase pvp | --phase dp
+experiment_name: "baseline_01_unet3d_gan"
+seed: 42
+
+model:
+  model_type: "unet3d"
+  in_ch: 1
+  out_ch: 1
+  channels: 16
+  blocks: 2
+  residual_delta: true
+  use_phase_cond: false
+  use_gan: true
+  disc_ndf: 32
+  disc_n_layers: 3
+
+loss:
+  gan_mode: "lsgan"
+  lambda_adv: 1.0
+  lambda_pix: 100.0
+  lambda_sparse: 0.0
+  lambda_sep: 0.0
+  sep_margin: 0.015
+  roi_weight: 1.0
+
+data:
+  phase: "pvp"
+  patch_size: [32, 128, 128]
+  patches_per_volume: 16
+  hu_window: [-1000.0, 1000.0]
+  input_is_normalized: true
+  max_patients: 70
+  train_ratio: 0.70
+  val_ratio: 0.15
+  fg_sample_prob: 0.70
+  num_workers: 2
+
+train:
+  epochs: 20
+  batch_size: 4
+  grad_accum_steps: 1
+  lr_g: 2.0e-4
+  lr_d: 1.0e-4
+  beta1: 0.5
+  beta2: 0.999
+  poly_power: 0.9
+  gan_warmup_epochs: 2
+  amp: true
+  grad_clip_norm: 5.0

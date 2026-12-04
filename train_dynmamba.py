@@ -15,13 +15,14 @@ from torch.utils.data import DataLoader
 from torch.utils.data.distributed import DistributedSampler
 
 from dynmamba.data.mct_dataset import (
-    MCTPatchDataset,
-    MCTVolumeDataset,
+    MCTPhasePairDataset,
+    MCTPhaseVolumeDataset,
     discover_and_split_patients,
     norm_to_hu,
+    resolve_phase_list,
 )
 from dynmamba.models.builder import build_discriminator, build_generator, sliding_window_infer_3d
-from dynmamba.models.losses import DynMambaLoss, GANLoss3D
+from dynmamba.models.losses import GANLoss3D, PhaseAwareLoss
 from dynmamba.utils.metrics_q1 import (
     FULL_WINDOW_HU,
     SOFT_WINDOW_HU,
@@ -33,10 +34,11 @@ from dynmamba.utils.seed import make_torch_generator, make_worker_init_fn, seed_
 
 
 def parse_args():
-    parser = argparse.ArgumentParser(description="Train 3D DynMamba-GAN on MCT-LTDiag")
+    parser = argparse.ArgumentParser(description="Train 3D DynMamba-GAN / Fair Baselines on MCT-LTDiag")
     parser.add_argument("--config", type=str, required=True, help="Path to YAML config file")
     parser.add_argument("--data_root", type=str, required=True, help="Root directory of MCT-LTDiag")
     parser.add_argument("--output_dir", type=str, required=True, help="Directory to save checkpoints & logs")
+    parser.add_argument("--phase", type=str, default=None, help="Phase mode: ap | pvp | dp (single) or all (unified)")
     parser.add_argument("--max_patients", type=int, default=None, help="Max patients in TRAIN split (val & test kept intact)")
     parser.add_argument("--seed", type=int, default=None, help="Override global seed")
     parser.add_argument("--epochs", type=int, default=None, help="Override number of epochs")
@@ -51,6 +53,8 @@ def load_config(args) -> Dict:
         cfg = yaml.safe_load(f)
     if args.seed is not None:
         cfg["seed"] = int(args.seed)
+    if args.phase is not None:
+        cfg["data"]["phase"] = str(args.phase).lower()
     if args.max_patients is not None:
         cfg["data"]["max_patients"] = int(args.max_patients)
     if args.epochs is not None:
@@ -95,46 +99,52 @@ def evaluate_val(
     patch_size,
     hu_window,
     use_amp: bool,
+    use_phase_cond: bool,
+    active_phases: List[str],
 ) -> Dict[str, float]:
     """Validate using Clean Body Mask + Dual-Window (Full [-1000,1000] & Soft [-200,300] HU)."""
     net_g.eval()
     hu_min, hu_max = float(hu_window[0]), float(hu_window[1])
-    full_maes, full_psnrs = [[], [], []], [[], [], []]
-    soft_maes, soft_psnrs = [[], [], []], [[], [], []]
+    full_maes: Dict[str, List[float]] = {p: [] for p in active_phases}
+    full_psnrs: Dict[str, List[float]] = {p: [] for p in active_phases}
+    soft_maes: Dict[str, List[float]] = {p: [] for p in active_phases}
+    soft_psnrs: Dict[str, List[float]] = {p: [] for p in active_phases}
 
     l_full = FULL_WINDOW_HU[1] - FULL_WINDOW_HU[0]
     l_soft = SOFT_WINDOW_HU[1] - SOFT_WINDOW_HU[0]
 
     for batch in val_loader:
         ncct = batch["ncct"].to(device, non_blocking=True)
-        cect = batch["cect"].to(device, non_blocking=True)
-        pred = sliding_window_infer_3d(net_g, ncct, patch_size=patch_size, overlap=(8, 32, 32), use_amp=use_amp)
+        target = batch["target"].to(device, non_blocking=True)
+        pname = str(batch["phase_name"][0]).lower()
+        pid = int(batch["phase_id"][0]) if use_phase_cond else None
 
-        pred_hu = norm_to_hu(pred.cpu().numpy()[0], hu_min, hu_max)
-        gt_hu = norm_to_hu(cect.cpu().numpy()[0], hu_min, hu_max)
-        for p_idx in range(3):
-            body_mask = build_clean_body_mask(gt_hu[p_idx])
-            p_full = np.clip(pred_hu[p_idx], *FULL_WINDOW_HU)
-            t_full = np.clip(gt_hu[p_idx], *FULL_WINDOW_HU)
-            full_maes[p_idx].append(compute_mae_hu(p_full, t_full, body_mask))
-            full_psnrs[p_idx].append(compute_psnr_db(p_full, t_full, l_full, body_mask))
+        pred = sliding_window_infer_3d(net_g, ncct, phase_id=pid, patch_size=patch_size, overlap=(8, 32, 32), use_amp=use_amp)
 
-            p_soft = np.clip(pred_hu[p_idx], *SOFT_WINDOW_HU)
-            t_soft = np.clip(gt_hu[p_idx], *SOFT_WINDOW_HU)
-            soft_maes[p_idx].append(compute_mae_hu(p_soft, t_soft, body_mask))
-            soft_psnrs[p_idx].append(compute_psnr_db(p_soft, t_soft, l_soft, body_mask))
+        pred_hu = norm_to_hu(pred.cpu().numpy()[0, 0], hu_min, hu_max)
+        gt_hu = norm_to_hu(target.cpu().numpy()[0, 0], hu_min, hu_max)
+        body_mask = build_clean_body_mask(gt_hu)
 
-    names = ["ap", "pvp", "dp"]
+        p_full = np.clip(pred_hu, *FULL_WINDOW_HU)
+        t_full = np.clip(gt_hu, *FULL_WINDOW_HU)
+        full_maes[pname].append(compute_mae_hu(p_full, t_full, body_mask))
+        full_psnrs[pname].append(compute_psnr_db(p_full, t_full, l_full, body_mask))
+
+        p_soft = np.clip(pred_hu, *SOFT_WINDOW_HU)
+        t_soft = np.clip(gt_hu, *SOFT_WINDOW_HU)
+        soft_maes[pname].append(compute_mae_hu(p_soft, t_soft, body_mask))
+        soft_psnrs[pname].append(compute_psnr_db(p_soft, t_soft, l_soft, body_mask))
+
     metrics: Dict[str, float] = {}
-    for i, n in enumerate(names):
-        metrics[f"val_full_mae_{n}"] = float(np.nanmean(full_maes[i]))
-        metrics[f"val_full_psnr_{n}"] = float(np.nanmean(full_psnrs[i]))
-        metrics[f"val_soft_mae_{n}"] = float(np.nanmean(soft_maes[i]))
-        metrics[f"val_soft_psnr_{n}"] = float(np.nanmean(soft_psnrs[i]))
-    metrics["val_full_mae_mean"] = float(np.mean([metrics[f"val_full_mae_{n}"] for n in names]))
-    metrics["val_full_psnr_mean"] = float(np.mean([metrics[f"val_full_psnr_{n}"] for n in names]))
-    metrics["val_soft_mae_mean"] = float(np.mean([metrics[f"val_soft_mae_{n}"] for n in names]))
-    metrics["val_soft_psnr_mean"] = float(np.mean([metrics[f"val_soft_psnr_{n}"] for n in names]))
+    for n in active_phases:
+        metrics[f"val_full_mae_{n}"] = float(np.nanmean(full_maes[n]))
+        metrics[f"val_full_psnr_{n}"] = float(np.nanmean(full_psnrs[n]))
+        metrics[f"val_soft_mae_{n}"] = float(np.nanmean(soft_maes[n]))
+        metrics[f"val_soft_psnr_{n}"] = float(np.nanmean(soft_psnrs[n]))
+    metrics["val_full_mae_mean"] = float(np.mean([metrics[f"val_full_mae_{n}"] for n in active_phases]))
+    metrics["val_full_psnr_mean"] = float(np.mean([metrics[f"val_full_psnr_{n}"] for n in active_phases]))
+    metrics["val_soft_mae_mean"] = float(np.mean([metrics[f"val_soft_mae_{n}"] for n in active_phases]))
+    metrics["val_soft_psnr_mean"] = float(np.mean([metrics[f"val_soft_psnr_{n}"] for n in active_phases]))
     return metrics
 
 
@@ -148,98 +158,110 @@ def main():
         seed = int(cfg.get("seed", 42))
         seed_everything(seed + rank, deterministic=True)
 
+        dcfg = cfg["data"]
+        tcfg = cfg["train"]
+        lcfg = cfg["loss"]
+        mcfg = cfg["model"]
+
+        phase_mode = str(dcfg.get("phase", "all")).lower()
+        active_phases = resolve_phase_list(phase_mode)
+        use_phase_cond = bool(mcfg.get("use_phase_cond", False))
+        if phase_mode == "all" and not use_phase_cond:
+            raise ValueError("phase='all' requires use_phase_cond=True (Unified model). For baselines, pass --phase ap|pvp|dp.")
+
         if is_main:
             os.makedirs(args.output_dir, exist_ok=True)
             with open(os.path.join(args.output_dir, "resolved_config.yaml"), "w", encoding="utf-8") as f:
                 yaml.safe_dump(cfg, f, sort_keys=False)
-        if is_ddp:
-            dist.barrier()
 
-        dcfg = cfg["data"]
-        tcfg = cfg["train"]
-        lcfg = cfg["loss"]
-
-        split_path = os.path.join(args.output_dir, f"split_seed{seed}_n{dcfg.get('max_patients', 'all')}.json")
+        split_path = os.path.join(args.output_dir, f"split_seed{seed}_n{dcfg.get('max_patients', 'all')}.json") if is_main else None
         splits = discover_and_split_patients(
             data_root=args.data_root,
             max_patients=dcfg.get("max_patients"),
             train_ratio=float(dcfg.get("train_ratio", 0.70)),
             val_ratio=float(dcfg.get("val_ratio", 0.15)),
             seed=seed,
-            save_split_path=split_path if is_main else None,
+            save_split_path=split_path,
         )
 
         patch_size = tuple(int(x) for x in dcfg.get("patch_size", [32, 128, 128]))
-        hu_window = tuple(float(x) for x in dcfg.get("hu_window", [-160.0, 240.0]))
+        hu_window = tuple(float(x) for x in dcfg.get("hu_window", [-1000.0, 1000.0]))
+        input_norm = bool(dcfg.get("input_is_normalized", True))
 
-        train_ds = MCTPatchDataset(
+        train_ds = MCTPhasePairDataset(
             splits["train"],
+            phase=phase_mode,
             patch_size=patch_size,
-            patches_per_volume=int(dcfg.get("patches_per_volume", 4)),
+            patches_per_volume=int(dcfg.get("patches_per_volume", 16)),
             hu_window=hu_window,
             fg_sample_prob=float(dcfg.get("fg_sample_prob", 0.70)),
             augment=True,
-            seed=seed + rank,
+            input_is_normalized=input_norm,
         )
-        val_ds = MCTVolumeDataset(splits["val"], hu_window=hu_window)
+        val_ds = MCTPhaseVolumeDataset(
+            splits["val"],
+            phase=phase_mode,
+            hu_window=hu_window,
+            input_is_normalized=input_norm,
+        )
 
         train_sampler = (
             DistributedSampler(train_ds, num_replicas=world_size, rank=rank, shuffle=True, seed=seed, drop_last=True)
             if is_ddp
             else None
         )
+        num_workers = int(dcfg.get("num_workers", 2))
         train_loader = DataLoader(
             train_ds,
-            batch_size=int(tcfg.get("batch_size", 2)),
+            batch_size=int(tcfg.get("batch_size", 4)),
             shuffle=(train_sampler is None),
             sampler=train_sampler,
-            num_workers=int(dcfg.get("num_workers", 2)),
+            num_workers=num_workers,
             pin_memory=True,
-            persistent_workers=int(dcfg.get("num_workers", 2)) > 0,
-            worker_init_fn=make_worker_init_fn(seed + rank),
-            generator=make_torch_generator(seed + rank),
+            persistent_workers=(num_workers > 0),
+            worker_init_fn=make_worker_init_fn(seed + rank * 1000),
+            generator=None if is_ddp else make_torch_generator(seed),
             drop_last=True,
         )
         val_loader = DataLoader(val_ds, batch_size=1, shuffle=False, num_workers=1)
 
-        if torch.cuda.is_available():
-            device = torch.device(f"cuda:{local_rank}" if is_ddp else "cuda")
-        else:
-            device = torch.device("cpu")
-
+        device = torch.device(f"cuda:{local_rank}" if torch.cuda.is_available() else "cpu")
         raw_g = build_generator(cfg, allow_fallback=args.allow_fallback).to(device)
         raw_d = build_discriminator(cfg)
         if raw_d is not None:
             raw_d = raw_d.to(device)
 
-        n_params_g = sum(p.numel() for p in raw_g.parameters())
-        n_params_d = sum(p.numel() for p in raw_d.parameters()) if raw_d is not None else 0
-
         if is_ddp:
-            ddp_kwargs = {"device_ids": [local_rank], "output_device": local_rank} if device.type == "cuda" else {}
-            net_g = DDP(raw_g, **ddp_kwargs)
-            net_d = DDP(raw_d, **ddp_kwargs) if raw_d is not None else None
+            net_g = DDP(raw_g, device_ids=[local_rank] if device.type == "cuda" else None)
+            net_d = DDP(raw_d, device_ids=[local_rank] if device.type == "cuda" else None) if raw_d is not None else None
         else:
             net_g = raw_g
             net_d = raw_d
 
+        n_params_g = sum(p.numel() for p in raw_g.parameters())
+        n_params_d = sum(p.numel() for p in raw_d.parameters()) if raw_d is not None else 0
         if is_main:
             print(
-                f"[{cfg['experiment_name']}] DDP={is_ddp} (world_size={world_size}) | "
-                f"G params: {n_params_g:,} ({n_params_g/1e6:.3f}M) | D params: {n_params_d:,}"
+                f"[{cfg['experiment_name']} | phase={phase_mode}] DDP={is_ddp} (world_size={world_size}) | "
+                f"Train pairs={len(train_ds)//int(dcfg.get('patches_per_volume', 16))} | "
+                f"G={n_params_g:,} ({n_params_g/1e6:.3f}M) | D={n_params_d:,}",
+                flush=True,
             )
 
-        criterion_g = DynMambaLoss(
+        lambda_sep = float(lcfg.get("lambda_sep", 0.0))
+        criterion_g = PhaseAwareLoss(
             lambda_adv=float(lcfg.get("lambda_adv", 1.0)),
             lambda_pix=float(lcfg.get("lambda_pix", 100.0)),
-            lambda_dyn=float(lcfg.get("lambda_dyn", 30.0)),
+            lambda_sparse=float(lcfg.get("lambda_sparse", 0.0)),
+            lambda_sep=lambda_sep,
+            sep_margin=float(lcfg.get("sep_margin", 0.015)),
             gan_mode=str(lcfg.get("gan_mode", "lsgan")),
             roi_weight=float(lcfg.get("roi_weight", 1.0)),
         )
         criterion_d = GANLoss3D(gan_mode=str(lcfg.get("gan_mode", "lsgan")))
 
         epochs = int(tcfg.get("epochs", 20))
-        grad_accum = max(1, int(tcfg.get("grad_accum_steps", 4)))
+        grad_accum = max(1, int(tcfg.get("grad_accum_steps", 1)))
         poly_power = float(tcfg.get("poly_power", 0.9))
         warmup_epochs = int(tcfg.get("gan_warmup_epochs", 2))
         grad_clip = float(tcfg.get("grad_clip_norm", 5.0))
@@ -282,7 +304,7 @@ def main():
                 net_d.train()
 
             use_adv_now = (net_d is not None) and (epoch > warmup_epochs)
-            epoch_logs: Dict[str, List[float]] = {"g_total": [], "g_pix": [], "g_dyn": [], "g_adv": [], "d_loss": []}
+            epoch_logs: Dict[str, List[float]] = {"g_total": [], "g_pix": [], "g_sparse": [], "g_sep": [], "g_adv": [], "d_loss": []}
 
             opt_g.zero_grad(set_to_none=True)
             if opt_d is not None:
@@ -290,11 +312,11 @@ def main():
 
             for step_idx, batch in enumerate(train_loader, start=1):
                 ncct = batch["ncct"].to(device, non_blocking=True)
-                cect = batch["cect"].to(device, non_blocking=True)
+                target = batch["target"].to(device, non_blocking=True)
                 roi_mask = batch["roi_mask"].to(device, non_blocking=True)
+                phase_id = batch["phase_id"].to(device, non_blocking=True) if use_phase_cond else None
                 is_sync_step = (step_idx % grad_accum == 0) or (step_idx == len(train_loader))
 
-                # 1) Generator step
                 if net_d is not None:
                     for p in net_d.parameters():
                         p.requires_grad_(False)
@@ -302,13 +324,24 @@ def main():
                 g_sync_ctx = contextlib.nullcontext() if (not is_ddp or is_sync_step) else net_g.no_sync()
                 with g_sync_ctx:
                     with torch.amp.autocast("cuda", enabled=use_amp):
-                        pred_3p = net_g(ncct)
-                        disc_fake = net_d(ncct, pred_3p) if use_adv_now else None
+                        pred_1p = net_g(ncct, phase_id=phase_id) if use_phase_cond else net_g(ncct)
+                        pred_alt = None
+                        if use_phase_cond and lambda_sep > 0.0:
+                            shift = torch.randint(1, 3, phase_id.shape, device=device)
+                            alt_phase_id = (phase_id + shift) % 3
+                            pred_alt = net_g(ncct, phase_id=alt_phase_id)
+
+                        if use_adv_now and net_d is not None:
+                            disc_fake = net_d(ncct, pred_1p, phase_id=phase_id) if use_phase_cond else net_d(ncct, pred_1p)
+                        else:
+                            disc_fake = None
+
                         loss_g, g_stats = criterion_g(
-                            pred_3p=pred_3p,
-                            target_3p=cect,
+                            pred_1p=pred_1p,
+                            target_1p=target,
                             ncct=ncct,
                             disc_pred_fake=disc_fake,
+                            pred_alt=pred_alt,
                             use_adv=use_adv_now,
                             roi_mask=roi_mask,
                         )
@@ -324,18 +357,21 @@ def main():
                     opt_g.zero_grad(set_to_none=True)
                     sched_g.step()
 
-                for k in ("g_total", "g_pix", "g_dyn", "g_adv"):
+                for k in ("g_total", "g_pix", "g_sparse", "g_sep", "g_adv"):
                     epoch_logs[k].append(g_stats[k])
 
-                # 2) Discriminator step (after warmup)
                 if use_adv_now and net_d is not None and opt_d is not None and scaler_d is not None:
                     for p in net_d.parameters():
                         p.requires_grad_(True)
                     d_sync_ctx = contextlib.nullcontext() if (not is_ddp or is_sync_step) else net_d.no_sync()
                     with d_sync_ctx:
                         with torch.amp.autocast("cuda", enabled=use_amp):
-                            pred_real = net_d(ncct, cect)
-                            pred_fake = net_d(ncct, pred_3p.detach())
+                            if use_phase_cond:
+                                pred_real = net_d(ncct, target, phase_id=phase_id)
+                                pred_fake = net_d(ncct, pred_1p.detach(), phase_id=phase_id)
+                            else:
+                                pred_real = net_d(ncct, target)
+                                pred_fake = net_d(ncct, pred_1p.detach())
                             loss_d = 0.5 * (
                                 criterion_d(pred_real, target_is_real=True)
                                 + criterion_d(pred_fake, target_is_real=False)
@@ -359,8 +395,8 @@ def main():
                 if is_main and (step_idx % 100 == 0 or step_idx == len(train_loader)):
                     print(
                         f"  [Epoch {epoch:02d}/{epochs}] Step {step_idx:04d}/{len(train_loader):04d} | "
-                        f"G={g_stats['g_total']:.2f} (pix={g_stats['g_pix']:.4f}, dyn={g_stats['g_dyn']:.4f}, adv={g_stats['g_adv']:.4f}) | "
-                        f"D={epoch_logs['d_loss'][-1]:.4f}",
+                        f"G={g_stats['g_total']:.2f} (pix={g_stats['g_pix']:.4f}, sp={g_stats['g_sparse']:.4f}, "
+                        f"sep={g_stats['g_sep']:.4f}, adv={g_stats['g_adv']:.4f}) | D={epoch_logs['d_loss'][-1]:.4f}",
                         flush=True,
                     )
 
@@ -368,7 +404,9 @@ def main():
                 dist.barrier()
 
             if is_main:
-                val_metrics = evaluate_val(raw_g, val_loader, device, patch_size, hu_window, use_amp)
+                val_metrics = evaluate_val(
+                    raw_g, val_loader, device, patch_size, hu_window, use_amp, use_phase_cond, active_phases
+                )
                 dt = time.time() - t0
                 epoch_times.append(dt)
 
@@ -377,7 +415,8 @@ def main():
                     "lr_g": float(opt_g.param_groups[0]["lr"]),
                     "train_g_total": float(np.mean(epoch_logs["g_total"])),
                     "train_g_pix": float(np.mean(epoch_logs["g_pix"])),
-                    "train_g_dyn": float(np.mean(epoch_logs["g_dyn"])),
+                    "train_g_sparse": float(np.mean(epoch_logs["g_sparse"])),
+                    "train_g_sep": float(np.mean(epoch_logs["g_sep"])),
                     "train_g_adv": float(np.mean(epoch_logs["g_adv"])),
                     "train_d_loss": float(np.mean(epoch_logs["d_loss"])),
                     **val_metrics,
@@ -385,10 +424,10 @@ def main():
                 }
                 history.append(row)
                 print(
-                    f"Epoch {epoch:02d}/{epochs} | G={row['train_g_total']:.2f} "
-                    f"(pix={row['train_g_pix']:.4f}, dyn={row['train_g_dyn']:.4f}) | "
+                    f"Epoch {epoch:02d}/{epochs} | G={row['train_g_total']:.2f} | "
                     f"Soft MAE={row['val_soft_mae_mean']:.2f} HU (PSNR={row['val_soft_psnr_mean']:.2f} dB) | "
-                    f"Full MAE={row['val_full_mae_mean']:.2f} HU | {dt:.1f}s"
+                    f"Full MAE={row['val_full_mae_mean']:.2f} HU | {dt:.1f}s",
+                    flush=True,
                 )
 
                 ckpt = {
@@ -407,7 +446,6 @@ def main():
                 dist.barrier()
 
         if is_main:
-            # Save history CSV & run summary JSON
             hist_path = os.path.join(args.output_dir, "history.csv")
             with open(hist_path, "w", newline="", encoding="utf-8") as f:
                 writer = csv.DictWriter(f, fieldnames=list(history[0].keys()))
@@ -419,12 +457,13 @@ def main():
             )
             summary = {
                 "experiment_name": cfg["experiment_name"],
+                "phase_mode": phase_mode,
                 "seed": seed,
                 "world_size": world_size,
                 "params_g": n_params_g,
                 "params_g_m": round(n_params_g / 1e6, 4),
                 "params_d": n_params_d,
-                "best_val_mae_hu": best_val_mae,
+                "best_val_soft_mae_hu": round(best_val_mae, 4),
                 "peak_vram_gb": round(peak_vram_gb, 3),
                 "avg_epoch_sec": round(float(np.mean(epoch_times)), 2),
                 "train_patients": len(splits["train"]),

@@ -10,6 +10,9 @@ import torch
 from torch.utils.data import Dataset
 
 
+PHASE_TO_ID: Dict[str, int] = {"ap": 0, "pvp": 1, "dp": 2}
+ID_TO_PHASE: Dict[int, str] = {0: "AP", 1: "PVP", 2: "DP"}
+
 PHASE_ALIASES = {
     "NC": ["nc", "ncct", "non_contrast", "non-contrast", "noncontrast", "plain"],
     "AP": ["ap", "art", "arterial", "artery"],
@@ -98,18 +101,24 @@ def _discover_from_manifest(data_root: Path) -> Optional[Tuple[Dict[str, List[Di
                         return str(p if p.is_absolute() else (data_root / p))
                 return None
 
-            nc = _resolve(["nc", "NC", "ncct", "NCCT"])
+            nc_common = _resolve(["nc", "NC", "ncct", "NCCT"])
+            nc_ap = _resolve(["nc_ap", "NC_AP"]) or nc_common
+            nc_pvp = _resolve(["nc_pvp", "NC_PVP"]) or nc_common
+            nc_dp = _resolve(["nc_dp", "NC_DP"]) or nc_common
+
             ap = _resolve(["ap", "AP", "art", "arterial"])
             pvp = _resolve(["pvp", "PVP", "ven", "venous"])
             dp = _resolve(["dp", "DP", "del", "delayed"])
-            if not (nc and ap and pvp and dp):
+            if not (ap and pvp and dp and nc_ap and nc_pvp and nc_dp):
                 continue
 
             rec: Dict[str, Optional[str]] = {
                 "patient_id": str(pid),
-                "NC": nc,
+                "NC_AP": nc_ap,
                 "AP": ap,
+                "NC_PVP": nc_pvp,
                 "PVP": pvp,
+                "NC_DP": nc_dp,
                 "DP": dp,
                 "LIVER": _resolve(["liver_mask", "liver", "LIVER"]),
                 "TUMOR": _resolve(["tumor_mask", "tumor", "TUMOR"]),
@@ -153,9 +162,11 @@ def _scan_patient_folder(folder: Path) -> List[Dict[str, Optional[str]]]:
             tumor = _match_phase_file(niftis, PHASE_ALIASES["TUMOR"])
             records.append({
                 "patient_id": pdir.name,
-                "NC": str(nc),
+                "NC_AP": str(nc),
                 "AP": str(ap),
+                "NC_PVP": str(nc),
                 "PVP": str(pvp),
+                "NC_DP": str(nc),
                 "DP": str(dp),
                 "LIVER": str(liver) if liver else None,
                 "TUMOR": str(tumor) if tumor else None,
@@ -174,11 +185,8 @@ def discover_and_split_patients(
 ) -> Dict[str, List[Dict[str, Optional[str]]]]:
     """
     Load train / val / test splits for MCT-LTDiag:
-    - If `manifest.csv` has a `split` column OR `data_root` has `train/`, `val/`, `test/` folders,
-      `val` and `test` are preserved 100% intact, and `max_patients` caps ONLY the `train` split
-      (deterministically sampled using `seed`).
-    - Otherwise, splits the flat patient list into train / val / test first, then caps ONLY `train`
-      to `max_patients`.
+    - Preserves `val` and `test` 100% intact.
+    - Caps ONLY `train` to `max_patients` deterministically via `seed`.
     """
     root = Path(data_root)
     if not root.exists():
@@ -212,9 +220,7 @@ def discover_and_split_patients(
     else:
         all_patients = _scan_patient_folder(root)
         if len(all_patients) < 3:
-            raise RuntimeError(
-                f"No valid 4-phase (NC, AP, PVP, DP) patients found under {data_root}."
-            )
+            raise RuntimeError(f"No valid 4-phase (NC, AP, PVP, DP) patients found under {data_root}.")
         rng.shuffle(all_patients)
         n = len(all_patients)
         n_train = max(1, int(round(n * train_ratio)))
@@ -226,7 +232,6 @@ def discover_and_split_patients(
         val_all = all_patients[n_train : n_train + n_val]
         test_all = all_patients[n_train + n_val :]
 
-    # Cap ONLY the train split to max_patients deterministically
     train_shuffled = list(train_all)
     rng.shuffle(train_shuffled)
     if max_patients is not None and max_patients > 0:
@@ -237,11 +242,7 @@ def discover_and_split_patients(
     else:
         train_selected = sorted(train_shuffled, key=lambda r: r["patient_id"] or "")
 
-    splits = {
-        "train": train_selected,
-        "val": val_all,
-        "test": test_all,
-    }
+    splits = {"train": train_selected, "val": val_all, "test": test_all}
 
     if save_split_path is not None:
         os.makedirs(os.path.dirname(save_split_path), exist_ok=True)
@@ -259,18 +260,6 @@ def discover_and_split_patients(
     return splits
 
 
-def _align_to_shape(vol: np.ndarray, target_shape: Tuple[int, int, int], is_mask: bool = False) -> np.ndarray:
-    """Align a 3D (D, H, W) volume to the reference PVP shape if shapes differ."""
-    if vol.shape == target_shape:
-        return vol
-    t = torch.from_numpy(np.ascontiguousarray(vol, dtype=np.float32))[None, None, ...]
-    if is_mask:
-        out = torch.nn.functional.interpolate(t, size=target_shape, mode="nearest")
-    else:
-        out = torch.nn.functional.interpolate(t, size=target_shape, mode="trilinear", align_corners=False)
-    return out[0, 0].numpy().astype(np.float32)
-
-
 def _pad_to_min_shape(vols: List[np.ndarray], min_shape: Tuple[int, int, int], pad_val: float = -1.0) -> List[np.ndarray]:
     d, h, w = vols[0].shape
     pd = max(0, min_shape[0] - d)
@@ -282,40 +271,49 @@ def _pad_to_min_shape(vols: List[np.ndarray], min_shape: Tuple[int, int, int], p
     return [np.pad(v, pad_cfg, mode="constant", constant_values=pad_val) for v in vols]
 
 
-class MCTPatchDataset(Dataset):
+def resolve_phase_list(phase: str) -> List[str]:
+    p = phase.strip().lower()
+    if p == "all":
+        return ["ap", "pvp", "dp"]
+    if p in PHASE_TO_ID:
+        return [p]
+    raise ValueError(f"Unsupported phase '{phase}'. Choose from 'ap', 'pvp', 'dp', or 'all'.")
+
+
+class MCTPhasePairDataset(Dataset):
     """
-    3D Patch dataset (default 32x128x128) for training Unified Multi-Phase DynMamba-GAN.
-    Returns:
-        ncct: (1, D, H, W) in [-1, 1]
-        cect: (3, D, H, W) ordered [AP, PVP, DP] in [-1, 1]
-        roi_mask: (1, D, H, W) float32 (liver/tumor union if available, else soft-tissue fallback)
+    Native-space aligned 3D pair dataset (NC_p, Y_p, phase_id) supporting both:
+    - Single-phase mode (phase='ap' | 'pvp' | 'dp') for fair baselines.
+    - Unified multi-phase mode (phase='all') for Phase-Conditioned DynMamba-GAN.
+    Each phase pair is loaded directly from its own native aligned space without cross-phase resampling.
     """
 
     def __init__(
         self,
         records: List[Dict[str, Optional[str]]],
+        phase: str = "all",
         patch_size: Tuple[int, int, int] = (32, 128, 128),
         patches_per_volume: int = 16,
         hu_window: Tuple[float, float] = (-1000.0, 1000.0),
         fg_sample_prob: float = 0.70,
         augment: bool = True,
-        seed: int = 42,
-        cache_in_ram: bool = False,
         input_is_normalized: bool = True,
     ):
-        self.records = records
+        self.phases = resolve_phase_list(phase)
+        self.items: List[Tuple[Dict[str, Optional[str]], str, int]] = []
+        for rec in records:
+            for pname in self.phases:
+                self.items.append((rec, pname, PHASE_TO_ID[pname]))
+
         self.patch_size = tuple(int(x) for x in patch_size)
         self.patches_per_volume = int(patches_per_volume)
         self.hu_min, self.hu_max = float(hu_window[0]), float(hu_window[1])
         self.fg_sample_prob = float(fg_sample_prob)
         self.augment = augment
-        self.base_seed = int(seed)
-        self.cache_in_ram = cache_in_ram
         self.input_is_normalized = bool(input_is_normalized)
-        self._cache: Dict[str, Tuple[np.ndarray, np.ndarray, np.ndarray]] = {}
 
     def __len__(self) -> int:
-        return len(self.records) * self.patches_per_volume
+        return len(self.items) * self.patches_per_volume
 
     def _load_norm(self, path: str) -> np.ndarray:
         arr = load_nifti_dhw(path)
@@ -323,41 +321,28 @@ class MCTPatchDataset(Dataset):
             return np.clip(arr, -1.0, 1.0).astype(np.float32)
         return hu_to_norm(arr, self.hu_min, self.hu_max)
 
-    def _load_patient(self, rec: Dict[str, Optional[str]]) -> Tuple[np.ndarray, np.ndarray, np.ndarray]:
-        pid = rec["patient_id"]
-        if self.cache_in_ram and pid in self._cache:
-            return self._cache[pid]
+    def __getitem__(self, idx: int) -> Dict[str, torch.Tensor]:
+        pair_idx = idx // self.patches_per_volume
+        rec, pname, pid_int = self.items[pair_idx]
+        pkey = pname.upper()
 
-        nc = self._load_norm(rec["NC"])
-        ap = self._load_norm(rec["AP"])
-        pvp = self._load_norm(rec["PVP"])
-        dp = self._load_norm(rec["DP"])
+        nc = self._load_norm(rec[f"NC_{pkey}"])
+        tgt = self._load_norm(rec[pkey])
+        if nc.shape != tgt.shape:
+            raise RuntimeError(
+                f"Native pair shape mismatch for {rec['patient_id']} phase={pkey}: NC={nc.shape} vs {pkey}={tgt.shape}"
+            )
 
-        ref_shape = pvp.shape
-        nc = _align_to_shape(nc, ref_shape, is_mask=False)
-        ap = _align_to_shape(ap, ref_shape, is_mask=False)
-        dp = _align_to_shape(dp, ref_shape, is_mask=False)
-
-        if rec.get("LIVER"):
-            roi = _align_to_shape((load_nifti_dhw(rec["LIVER"]) > 0).astype(np.float32), ref_shape, is_mask=True)
-        elif rec.get("TUMOR"):
-            roi = _align_to_shape((load_nifti_dhw(rec["TUMOR"]) > 0).astype(np.float32), ref_shape, is_mask=True)
+        if pkey == "PVP" and rec.get("LIVER"):
+            roi = (load_nifti_dhw(rec["LIVER"]) > 0).astype(np.float32)
+        elif pkey == "PVP" and rec.get("TUMOR"):
+            roi = (load_nifti_dhw(rec["TUMOR"]) > 0).astype(np.float32)
         else:
             thresh = hu_to_norm(np.array([-200.0], dtype=np.float32), self.hu_min, self.hu_max)[0]
             roi = (nc > thresh).astype(np.float32)
 
-        nc, ap, pvp, dp = _pad_to_min_shape([nc, ap, pvp, dp], self.patch_size, pad_val=-1.0)
+        nc, tgt = _pad_to_min_shape([nc, tgt], self.patch_size, pad_val=-1.0)
         [roi] = _pad_to_min_shape([roi], self.patch_size, pad_val=0.0)
-
-        cect = np.stack([ap, pvp, dp], axis=0)
-        if self.cache_in_ram:
-            self._cache[pid] = (nc, cect, roi)
-        return nc, cect, roi
-
-    def __getitem__(self, idx: int) -> Dict[str, torch.Tensor]:
-        vol_idx = idx // self.patches_per_volume
-        rec = self.records[vol_idx]
-        nc, cect, roi = self._load_patient(rec)
 
         pd, ph, pw = self.patch_size
         d, h, w = nc.shape
@@ -379,41 +364,47 @@ class MCTPatchDataset(Dataset):
             x0 = random.randint(0, w - pw)
 
         nc_p = nc[z0 : z0 + pd, y0 : y0 + ph, x0 : x0 + pw][None, ...]
-        cect_p = cect[:, z0 : z0 + pd, y0 : y0 + ph, x0 : x0 + pw]
+        tgt_p = tgt[z0 : z0 + pd, y0 : y0 + ph, x0 : x0 + pw][None, ...]
         roi_p = roi[z0 : z0 + pd, y0 : y0 + ph, x0 : x0 + pw][None, ...]
 
         if self.augment:
             if random.random() < 0.5:
                 nc_p = nc_p[:, :, ::-1, :].copy()
-                cect_p = cect_p[:, :, ::-1, :].copy()
+                tgt_p = tgt_p[:, :, ::-1, :].copy()
                 roi_p = roi_p[:, :, ::-1, :].copy()
             if random.random() < 0.5:
                 nc_p = nc_p[:, :, :, ::-1].copy()
-                cect_p = cect_p[:, :, :, ::-1].copy()
+                tgt_p = tgt_p[:, :, :, ::-1].copy()
                 roi_p = roi_p[:, :, :, ::-1].copy()
 
         return {
             "ncct": torch.from_numpy(np.ascontiguousarray(nc_p)),
-            "cect": torch.from_numpy(np.ascontiguousarray(cect_p)),
+            "target": torch.from_numpy(np.ascontiguousarray(tgt_p)),
             "roi_mask": torch.from_numpy(np.ascontiguousarray(roi_p)),
+            "phase_id": torch.tensor(pid_int, dtype=torch.long),
         }
 
 
-class MCTVolumeDataset(Dataset):
-    """Full 3D volume dataset for validation and sliding-window evaluation."""
+class MCTPhaseVolumeDataset(Dataset):
+    """Full 3D volume pair dataset for validation & evaluation across single or all phases."""
 
     def __init__(
         self,
         records: List[Dict[str, Optional[str]]],
+        phase: str = "all",
         hu_window: Tuple[float, float] = (-1000.0, 1000.0),
         input_is_normalized: bool = True,
     ):
-        self.records = records
+        self.phases = resolve_phase_list(phase)
+        self.items: List[Tuple[Dict[str, Optional[str]], str, int]] = []
+        for rec in records:
+            for pname in self.phases:
+                self.items.append((rec, pname, PHASE_TO_ID[pname]))
         self.hu_min, self.hu_max = float(hu_window[0]), float(hu_window[1])
         self.input_is_normalized = bool(input_is_normalized)
 
     def __len__(self) -> int:
-        return len(self.records)
+        return len(self.items)
 
     def _load_norm(self, path: str) -> np.ndarray:
         arr = load_nifti_dhw(path)
@@ -422,28 +413,21 @@ class MCTVolumeDataset(Dataset):
         return hu_to_norm(arr, self.hu_min, self.hu_max)
 
     def __getitem__(self, idx: int) -> Dict[str, object]:
-        rec = self.records[idx]
-        nc = self._load_norm(rec["NC"])
-        ap = self._load_norm(rec["AP"])
-        pvp = self._load_norm(rec["PVP"])
-        dp = self._load_norm(rec["DP"])
+        rec, pname, pid_int = self.items[idx]
+        pkey = pname.upper()
+        nc = self._load_norm(rec[f"NC_{pkey}"])
+        tgt = self._load_norm(rec[pkey])
 
-        ref_shape = pvp.shape
-        nc = _align_to_shape(nc, ref_shape, is_mask=False)
-        ap = _align_to_shape(ap, ref_shape, is_mask=False)
-        dp = _align_to_shape(dp, ref_shape, is_mask=False)
-
-        cect = np.stack([ap, pvp, dp], axis=0)
         out: Dict[str, object] = {
             "patient_id": rec["patient_id"],
             "subtype": rec.get("subtype", "unknown"),
+            "phase_name": pkey,
+            "phase_id": pid_int,
             "ncct": torch.from_numpy(nc[None, ...]),
-            "cect": torch.from_numpy(cect),
+            "target": torch.from_numpy(tgt[None, ...]),
         }
-        if rec.get("LIVER"):
-            lm = _align_to_shape((load_nifti_dhw(rec["LIVER"]) > 0).astype(np.float32), ref_shape, is_mask=True)
-            out["liver_mask"] = torch.from_numpy(lm[None, ...])
-        if rec.get("TUMOR"):
-            tm = _align_to_shape((load_nifti_dhw(rec["TUMOR"]) > 0).astype(np.float32), ref_shape, is_mask=True)
-            out["tumor_mask"] = torch.from_numpy(tm[None, ...])
+        if pkey == "PVP" and rec.get("LIVER"):
+            out["liver_mask"] = torch.from_numpy((load_nifti_dhw(rec["LIVER"]) > 0).astype(np.float32)[None, ...])
+        if pkey == "PVP" and rec.get("TUMOR"):
+            out["tumor_mask"] = torch.from_numpy((load_nifti_dhw(rec["TUMOR"]) > 0).astype(np.float32)[None, ...])
         return out
