@@ -148,6 +148,30 @@ def evaluate_val(
     return metrics
 
 
+@torch.no_grad()
+def precompute_phase_moments(
+    train_loader: DataLoader,
+    num_phases: int,
+    device: torch.device,
+    is_ddp: bool,
+) -> torch.Tensor:
+    sum_mom = torch.zeros(num_phases, 2, dtype=torch.float32, device=device)
+    counts = torch.zeros(num_phases, dtype=torch.float32, device=device)
+    for batch in train_loader:
+        ncct = batch["ncct"].to(device, non_blocking=True)
+        target = batch["target"].to(device, non_blocking=True)
+        phase_id = batch["phase_id"].to(device, non_blocking=True)
+        gt_enh = torch.abs(target - ncct)
+        for i in range(gt_enh.shape[0]):
+            p = int(phase_id[i].item())
+            sum_mom[p] += PhaseAwareLoss.compute_sample_moment(gt_enh[i]).to(device)
+            counts[p] += 1.0
+    if is_ddp:
+        dist.all_reduce(sum_mom, op=dist.ReduceOp.SUM)
+        dist.all_reduce(counts, op=dist.ReduceOp.SUM)
+    return sum_mom / counts.clamp_min(1.0).unsqueeze(-1)
+
+
 def main():
     args = parse_args()
     cfg = load_config(args)
@@ -251,15 +275,23 @@ def main():
             )
 
         lambda_sep = float(lcfg.get("lambda_sep", 0.0))
+        sep_moment_mode = str(lcfg.get("sep_moment_mode", "ema")).lower()
+        num_phases = int(cfg["model"].get("num_phases", 3))
+        soft_hu_window = tuple(float(x) for x in lcfg.get("soft_hu_window", [-160.0, 240.0]))
         criterion_g = PhaseAwareLoss(
             lambda_adv=float(lcfg.get("lambda_adv", 1.0)),
             lambda_pix=float(lcfg.get("lambda_pix", 100.0)),
+            lambda_grad=float(lcfg.get("lambda_grad", 0.0)),
             lambda_sparse=float(lcfg.get("lambda_sparse", 0.0)),
             lambda_sep=lambda_sep,
-            sep_margin=float(lcfg.get("sep_margin", 0.20)),
+            sep_ema_momentum=float(lcfg.get("sep_ema_momentum", 0.05)),
+            sep_moment_mode=sep_moment_mode,
+            num_phases=num_phases,
             gan_mode=str(lcfg.get("gan_mode", "lsgan")),
             roi_weight=float(lcfg.get("roi_weight", 1.0)),
-        )
+            hu_window=hu_window,
+            soft_hu_window=soft_hu_window,
+        ).to(device)
         criterion_d = GANLoss3D(gan_mode=str(lcfg.get("gan_mode", "lsgan")))
 
         epochs = int(tcfg.get("epochs", 20))
@@ -293,6 +325,15 @@ def main():
         if device.type == "cuda":
             torch.cuda.reset_peak_memory_stats(device)
 
+        if use_phase_cond and lambda_sep > 0.0 and sep_moment_mode == "precompute":
+            mean_mom = precompute_phase_moments(train_loader, num_phases, device, is_ddp)
+            criterion_g.set_phase_moments(mean_mom)
+            if is_main:
+                mom_str = ", ".join(
+                    f"p{p}=[{mean_mom[p, 0]:.4f}, {mean_mom[p, 1]:.4f}]" for p in range(num_phases)
+                )
+                print(f"[Precompute Phase Moments] {mom_str}", flush=True)
+
         best_val_mae = float("inf")
         history: List[Dict[str, float]] = []
         epoch_times: List[float] = []
@@ -306,7 +347,17 @@ def main():
                 net_d.train()
 
             use_adv_now = (net_d is not None) and (epoch > warmup_epochs)
-            epoch_logs: Dict[str, List[float]] = {"g_total": [], "g_pix": [], "g_sparse": [], "g_sep": [], "g_adv": [], "d_loss": []}
+            use_sep_now = use_phase_cond and (lambda_sep > 0.0) and (epoch > warmup_epochs)
+            epoch_logs: Dict[str, List[float]] = {
+                "g_total": [],
+                "g_pix": [],
+                "g_grad": [],
+                "g_sparse": [],
+                "g_sep": [],
+                "g_m_auto": [],
+                "g_adv": [],
+                "d_loss": [],
+            }
 
             opt_g.zero_grad(set_to_none=True)
             if opt_d is not None:
@@ -328,7 +379,8 @@ def main():
                     with torch.amp.autocast("cuda", enabled=use_amp):
                         pred_1p = net_g(ncct, phase_id=phase_id) if use_phase_cond else net_g(ncct)
                         pred_alt = None
-                        if use_phase_cond and lambda_sep > 0.0:
+                        alt_phase_id = None
+                        if use_sep_now:
                             shift = torch.randint(1, 3, phase_id.shape, device=device)
                             alt_phase_id = (phase_id + shift) % 3
                             pred_alt = net_g(ncct, phase_id=alt_phase_id)
@@ -344,7 +396,10 @@ def main():
                             ncct=ncct,
                             disc_pred_fake=disc_fake,
                             pred_alt=pred_alt,
+                            phase_id=phase_id,
+                            alt_phase_id=alt_phase_id,
                             use_adv=use_adv_now,
+                            use_sep=use_sep_now,
                             roi_mask=roi_mask,
                         )
                         loss_g_scaled = loss_g / grad_accum
@@ -359,7 +414,7 @@ def main():
                     opt_g.zero_grad(set_to_none=True)
                     sched_g.step()
 
-                for k in ("g_total", "g_pix", "g_sparse", "g_sep", "g_adv"):
+                for k in ("g_total", "g_pix", "g_grad", "g_sparse", "g_sep", "g_m_auto", "g_adv"):
                     epoch_logs[k].append(g_stats[k])
 
                 if use_adv_now and net_d is not None and opt_d is not None and scaler_d is not None:
@@ -397,8 +452,9 @@ def main():
                 if is_main and (step_idx % 100 == 0 or step_idx == len(train_loader)):
                     print(
                         f"  [Epoch {epoch:02d}/{epochs}] Step {step_idx:04d}/{len(train_loader):04d} | "
-                        f"G={g_stats['g_total']:.2f} (pix={g_stats['g_pix']:.4f}, sp={g_stats['g_sparse']:.4f}, "
-                        f"sep={g_stats['g_sep']:.4f}, adv={g_stats['g_adv']:.4f}) | D={epoch_logs['d_loss'][-1]:.4f}",
+                        f"G={g_stats['g_total']:.2f} (pix={g_stats['g_pix']:.4f}, grad={g_stats['g_grad']:.4f}, "
+                        f"sp={g_stats['g_sparse']:.4f}, sep={g_stats['g_sep']:.4f} [m={g_stats['g_m_auto']:.3f}], "
+                        f"adv={g_stats['g_adv']:.4f}) | D={epoch_logs['d_loss'][-1]:.4f}",
                         flush=True,
                     )
 
@@ -417,8 +473,10 @@ def main():
                     "lr_g": float(opt_g.param_groups[0]["lr"]),
                     "train_g_total": float(np.mean(epoch_logs["g_total"])),
                     "train_g_pix": float(np.mean(epoch_logs["g_pix"])),
+                    "train_g_grad": float(np.mean(epoch_logs["g_grad"])),
                     "train_g_sparse": float(np.mean(epoch_logs["g_sparse"])),
                     "train_g_sep": float(np.mean(epoch_logs["g_sep"])),
+                    "train_g_m_auto": float(np.mean(epoch_logs["g_m_auto"])),
                     "train_g_adv": float(np.mean(epoch_logs["g_adv"])),
                     "train_d_loss": float(np.mean(epoch_logs["d_loss"])),
                     **val_metrics,

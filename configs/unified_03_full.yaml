@@ -1,4 +1,4 @@
-# Unified 03 (Proposed): Full Phase-Conditioned 3D DynMamba-GAN (Phase-FiLM + Delta-HU + L_sparse + L_sep)
+# Unified 03 (Proposed v4): Physics-Informed Phase-Conditioned 3D DynMamba-GAN (Phase-FiLM + Delta-HU + L_grad3D + L_static + L_sep^{anchor-auto})
 experiment_name: "unified_03_full"
 seed: 42
 
@@ -20,9 +20,11 @@ loss:
   gan_mode: "lsgan"
   lambda_adv: 1.0
   lambda_pix: 100.0
-  lambda_sparse: 5.0
-  lambda_sep: 10.0
-  sep_margin: 0.20
+  lambda_grad: 20.0
+  soft_hu_window: [-160.0, 240.0]
+  lambda_sparse: 2.5
+  lambda_sep: 3.0
+  sep_ema_momentum: 0.05
   roi_weight: 1.0
 
 data:
@@ -42,7 +44,7 @@ train:
   batch_size: 4
   grad_accum_steps: 1
   lr_g: 2.0e-4
-  lr_d: 5.0e-5
+  lr_d: 1.0e-4
   beta1: 0.5
   beta2: 0.999
   poly_power: 0.9
