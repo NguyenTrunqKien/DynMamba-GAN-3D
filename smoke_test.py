@@ -11,7 +11,7 @@ from dynmamba.utils.seed import seed_everything
 
 
 def main():
-    parser = argparse.ArgumentParser(description="Smoke test all 6 baseline & unified configs")
+    parser = argparse.ArgumentParser(description="Smoke test all baseline & unified configs")
     parser.add_argument("--cpu", action="store_true", help="Force CPU execution")
     parser.add_argument("--small", action="store_true", help="Use smaller patch (32x64x64) for fast smoke test")
     args = parser.parse_args()
@@ -22,7 +22,7 @@ def main():
         glob.glob(os.path.join(os.path.dirname(__file__), "configs", "baseline_*.yaml"))
         + glob.glob(os.path.join(os.path.dirname(__file__), "configs", "unified_*.yaml"))
     )
-    assert len(config_paths) == 6, f"Expected 6 configs, found {len(config_paths)}"
+    assert len(config_paths) == 8, f"Expected 8 configs, found {len(config_paths)}"
 
     print(f"Running smoke test on device={device}, input_shape={shape}")
 

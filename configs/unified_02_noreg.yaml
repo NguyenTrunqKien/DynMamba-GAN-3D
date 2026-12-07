@@ -1,4 +1,4 @@
-# Unified 02 (Ablation): Phase-Conditioned 3D DynMamba-GAN + Delta-HU WITHOUT L_sparse/L_sep
+# Unified 02 (Ablation): Phase-Conditioned 3D DynMamba-GAN + Delta-HU WITHOUT L_grad3D/L_static/L_sep
 experiment_name: "unified_02_noreg"
 seed: 42
 
@@ -20,9 +20,9 @@ loss:
   gan_mode: "lsgan"
   lambda_adv: 1.0
   lambda_pix: 100.0
+  lambda_grad: 0.0
   lambda_sparse: 0.0
   lambda_sep: 0.0
-  sep_margin: 0.015
   roi_weight: 1.0
 
 data:
@@ -42,7 +42,7 @@ train:
   batch_size: 4
   grad_accum_steps: 1
   lr_g: 2.0e-4
-  lr_d: 5.0e-5
+  lr_d: 1.0e-4
   beta1: 0.5
   beta2: 0.999
   poly_power: 0.9
